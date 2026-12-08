@@ -89,8 +89,18 @@
 └── examples/                           # 各语言示例服务端/客户端（互操作用）
     ├── node_server.js / node_client.js
     ├── python_server.py
-    └── csharp/
+    ├── csharp/
+    └── llama-cpp/                      # 真实案例：本地大模型无端口接入（见其 README）
 ```
+
+## 案例：llama.cpp 本地推理（无端口）
+
+[`examples/llama-cpp/`](examples/llama-cpp/README.md) 把 `llama.cpp` 接成真正的本地推理服务：
+`NativeService` 托管 `llama-ipc` 子进程，传输走 stdio / Unix socket / Windows 命名管道，**不开任何 TCP 端口**。
+帧层与 RPC 层直接复用 `cpp/include/ipc/*.hpp`，协议改造量为 0。
+
+实测（2 核 VM，Qwen3.5-0.8B Q4_0）：连接 + HELLO 握手 51 ms，生成 29.4 tok/s；
+覆盖 CRC 损坏重同步、token 鉴权、EVENT 流式回传、生成中取消。`node examples/llama-cpp/case.mjs` 可无人值守验收。
 
 ## 快速上手
 

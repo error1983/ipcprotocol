@@ -1,0 +1,2380 @@
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 57d53df..d4cd445 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -28,6 +28,7 @@ else()
+         add_subdirectory(server)
+     endif()
+     add_subdirectory(tokenize)
++    add_subdirectory(llama-ipc)
+     add_subdirectory(tts)
+     add_subdirectory(mtmd)
+     if (GGML_RPC)
+diff --git a/tools/llama-ipc/CMakeLists.txt b/tools/llama-ipc/CMakeLists.txt
+new file mode 100644
+index 0000000..744d151
+--- /dev/null
++++ b/tools/llama-ipc/CMakeLists.txt
+@@ -0,0 +1,18 @@
++# llama-ipc: 无端口 IPC 服务端（复用 ipcprotocol 的帧层/RPC 层）
++set(TARGET llama-ipc)
++
++add_executable(${TARGET} main.cpp)
++
++target_include_directories(${TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++
++target_link_libraries(${TARGET} PRIVATE llama llama-common ${CMAKE_THREAD_LIBS_INIT})
++
++if (WIN32)
++    target_link_libraries(${TARGET} PRIVATE ws2_32)
++endif()
++
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++
++if (LLAMA_INSTALL)
++    install(TARGETS ${TARGET} RUNTIME)
++endif()
+diff --git a/tools/llama-ipc/include/ipc/json.hpp b/tools/llama-ipc/include/ipc/json.hpp
+new file mode 100644
+index 0000000..2d148d9
+--- /dev/null
++++ b/tools/llama-ipc/include/ipc/json.hpp
+@@ -0,0 +1,311 @@
++// 零依赖 JSON 编解码，语义对齐 JS JSON.stringify/parse。
++// Bytes 类型仅用于顶层载荷/参数；参与 JSON 序列化时输出数字数组（对齐 JSON.stringify(Buffer)）。
++#pragma once
++
++#include <cstdint>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace ipc {
++
++class Json {
++public:
++    enum class Type { Null, Bool, Num, Str, Arr, Obj, Bytes };
++
++    Type type = Type::Null;
++    bool boolean = false;
++    double number = 0.0;
++    std::string str;
++    std::vector<Json> arr;
++    std::map<std::string, Json> obj;
++    std::vector<uint8_t> bytes;
++
++    static Json null() { return Json(); }
++    static Json ofBool(bool b) { Json j; j.type = Type::Bool; j.boolean = b; return j; }
++    static Json ofNum(double n) { Json j; j.type = Type::Num; j.number = n; return j; }
++    static Json ofStr(std::string s) { Json j; j.type = Type::Str; j.str = std::move(s); return j; }
++    static Json ofArr(std::vector<Json> a) { Json j; j.type = Type::Arr; j.arr = std::move(a); return j; }
++    static Json ofBytes(std::vector<uint8_t> b) { Json j; j.type = Type::Bytes; j.bytes = std::move(b); return j; }
++    static Json object() { Json j; j.type = Type::Obj; return j; }
++
++    Json& set(const std::string& key, Json v) {
++        obj[key] = std::move(v);
++        return *this;
++    }
++
++    const Json* find(const std::string& key) const {
++        auto it = obj.find(key);
++        return it == obj.end() ? nullptr : &it->second;
++    }
++
++    double asNum() const { return number; }
++    const std::string& asStr() const { return str; }
++    const std::vector<Json>& asArr() const { return arr; }
++    const std::vector<uint8_t>& asBytes() const { return bytes; }
++
++    // JS 真值语义：null/false/0/""/NaN 为假，其余（含空对象/数组）为真。
++    bool isTruthy() const {
++        switch (type) {
++            case Type::Null: return false;
++            case Type::Bool: return boolean;
++            case Type::Num: return number != 0.0 && !std::isnan(number);
++            case Type::Str: return !str.empty();
++            default: return true;
++        }
++    }
++
++    std::string dump() const {
++        std::string out;
++        writeValue(out);
++        return out;
++    }
++
++    static Json parse(const std::string& text) {
++        Parser p{text, 0};
++        p.skipWs();
++        Json v = p.value();
++        p.skipWs();
++        if (p.i != text.size()) throw std::runtime_error("json: trailing characters");
++        return v;
++    }
++
++private:
++    void writeValue(std::string& out) const {
++        switch (type) {
++            case Type::Null: out += "null"; break;
++            case Type::Bool: out += boolean ? "true" : "false"; break;
++            case Type::Num: writeNumber(out); break;
++            case Type::Str: writeString(out, str); break;
++            case Type::Bytes: {
++                out += '[';
++                for (size_t i = 0; i < bytes.size(); i++) {
++                    if (i) out += ',';
++                    out += std::to_string(static_cast<int>(bytes[i]));
++                }
++                out += ']';
++                break;
++            }
++            case Type::Arr: {
++                out += '[';
++                for (size_t i = 0; i < arr.size(); i++) {
++                    if (i) out += ',';
++                    arr[i].writeValue(out);
++                }
++                out += ']';
++                break;
++            }
++            case Type::Obj: {
++                out += '{';
++                bool first = true;
++                for (const auto& [k, v] : obj) {
++                    if (!first) out += ',';
++                    first = false;
++                    writeString(out, k);
++                    out += ':';
++                    v.writeValue(out);
++                }
++                out += '}';
++                break;
++            }
++        }
++    }
++
++    void writeNumber(std::string& out) const {
++        if (std::isnan(number) || std::isinf(number)) {
++            out += "null";
++        } else if (number == std::floor(number) && std::fabs(number) < 1e15) {
++            out += std::to_string(static_cast<long long>(number));
++        } else {
++            char buf[40];
++            snprintf(buf, sizeof(buf), "%.17g", number);
++            out += buf;
++        }
++    }
++
++    static void writeString(std::string& out, const std::string& s) {
++        out += '"';
++        for (unsigned char c : s) {
++            switch (c) {
++                case '"': out += "\\\""; break;
++                case '\\': out += "\\\\"; break;
++                case '\n': out += "\\n"; break;
++                case '\r': out += "\\r"; break;
++                case '\t': out += "\\t"; break;
++                case '\b': out += "\\b"; break;
++                case '\f': out += "\\f"; break;
++                default:
++                    if (c < 0x20) {
++                        char buf[8];
++                        snprintf(buf, sizeof(buf), "\\u%04x", c);
++                        out += buf;
++                    } else {
++                        out += static_cast<char>(c); // UTF-8 原样输出
++                    }
++            }
++        }
++        out += '"';
++    }
++
++    struct Parser {
++        // 递归深度上限：防止恶意深嵌套 JSON 打爆栈（超限抛异常走解析失败路径）
++        static constexpr int MAX_DEPTH = 64;
++
++        const std::string& s;
++        size_t i;
++        int depth = 0;
++
++        char peek() const { return i < s.size() ? s[i] : '\0'; }
++
++        void skipWs() {
++            while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
++        }
++
++        void expect(char c) {
++            if (peek() != c) throw std::runtime_error(std::string("json: expected '") + c + "'");
++            i++;
++        }
++
++        Json value() {
++            char c = peek();
++            if (c == '{' || c == '[') {
++                if (depth >= MAX_DEPTH) throw std::runtime_error("json: max depth exceeded");
++                depth++;
++                Json v = (c == '{') ? object() : array();
++                depth--;
++                return v;
++            }
++            if (c == '"') return Json::ofStr(string());
++            if (c == 't') { literal("true"); return Json::ofBool(true); }
++            if (c == 'f') { literal("false"); return Json::ofBool(false); }
++            if (c == 'n') { literal("null"); return Json::null(); }
++            if (c == '-' || (c >= '0' && c <= '9')) return number();
++            throw std::runtime_error("json: unexpected token");
++        }
++
++        void literal(const char* text) {
++            size_t n = strlen(text);
++            if (s.compare(i, n, text) != 0) throw std::runtime_error("json: invalid literal");
++            i += n;
++        }
++
++        Json object() {
++            expect('{');
++            Json j = Json::object();
++            skipWs();
++            if (peek() == '}') { i++; return j; }
++            for (;;) {
++                skipWs();
++                std::string key = string();
++                skipWs();
++                expect(':');
++                skipWs();
++                j.set(key, value());
++                skipWs();
++                if (peek() == ',') { i++; continue; }
++                expect('}');
++                return j;
++            }
++        }
++
++        Json array() {
++            expect('[');
++            std::vector<Json> a;
++            skipWs();
++            if (peek() == ']') { i++; return Json::ofArr(std::move(a)); }
++            for (;;) {
++                skipWs();
++                a.push_back(value());
++                skipWs();
++                if (peek() == ',') { i++; continue; }
++                expect(']');
++                return Json::ofArr(std::move(a));
++            }
++        }
++
++        std::string string() {
++            expect('"');
++            std::string out;
++            for (;;) {
++                if (i >= s.size()) throw std::runtime_error("json: unterminated string");
++                unsigned char c = static_cast<unsigned char>(s[i++]);
++                if (c == '"') return out;
++                if (c != '\\') { out += static_cast<char>(c); continue; }
++                if (i >= s.size()) throw std::runtime_error("json: unterminated escape");
++                char e = s[i++];
++                switch (e) {
++                    case '"': out += '"'; break;
++                    case '\\': out += '\\'; break;
++                    case '/': out += '/'; break;
++                    case 'b': out += '\b'; break;
++                    case 'f': out += '\f'; break;
++                    case 'n': out += '\n'; break;
++                    case 'r': out += '\r'; break;
++                    case 't': out += '\t'; break;
++                    case 'u': {
++                        uint32_t hi = hex4();
++                        uint32_t cp = hi;
++                        if (hi >= 0xD800 && hi <= 0xDBFF) {
++                            expect('\\');
++                            expect('u');
++                            uint32_t lo = hex4();
++                            if (lo < 0xDC00 || lo > 0xDFFF) throw std::runtime_error("json: bad surrogate");
++                            cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
++                        }
++                        appendUtf8(out, cp);
++                        break;
++                    }
++                    default: throw std::runtime_error("json: invalid escape");
++                }
++            }
++        }
++
++        uint32_t hex4() {
++            if (i + 4 > s.size()) throw std::runtime_error("json: truncated \\u");
++            uint32_t v = 0;
++            for (int k = 0; k < 4; k++) {
++                char c = s[i++];
++                v <<= 4;
++                if (c >= '0' && c <= '9') v |= c - '0';
++                else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
++                else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
++                else throw std::runtime_error("json: bad hex digit");
++            }
++            return v;
++        }
++
++        static void appendUtf8(std::string& out, uint32_t cp) {
++            if (cp < 0x80) {
++                out += static_cast<char>(cp);
++            } else if (cp < 0x800) {
++                out += static_cast<char>(0xC0 | (cp >> 6));
++                out += static_cast<char>(0x80 | (cp & 0x3F));
++            } else if (cp < 0x10000) {
++                out += static_cast<char>(0xE0 | (cp >> 12));
++                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
++                out += static_cast<char>(0x80 | (cp & 0x3F));
++            } else {
++                out += static_cast<char>(0xF0 | (cp >> 18));
++                out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
++                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
++                out += static_cast<char>(0x80 | (cp & 0x3F));
++            }
++        }
++
++        Json number() {
++            size_t start = i;
++            while (i < s.size()) {
++                char c = s[i];
++                if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') i++;
++                else break;
++            }
++            return Json::ofNum(std::stod(s.substr(start, i - start)));
++        }
++    };
++};
++
++} // namespace ipc
+\ No newline at end of file
+diff --git a/tools/llama-ipc/include/ipc/message_stream.hpp b/tools/llama-ipc/include/ipc/message_stream.hpp
+new file mode 100644
+index 0000000..4dd9ba5
+--- /dev/null
++++ b/tools/llama-ipc/include/ipc/message_stream.hpp
+@@ -0,0 +1,346 @@
++// MessageStream 帧层：长度头分帧 + 可选 CRC32 + 错误包与重同步。
++// 回调必须在 start() 之前设置；RpcProtocol 会自动处理。
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstring>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace ipc {
++
++constexpr uint8_t ERR_LENGTH_CRC_FAILED = 1;
++constexpr uint8_t ERR_MESSAGE_CRC_FAILED = 2;
++constexpr uint8_t ERR_BUFFER_OVERFLOW = 3;
++
++// 带错误码的流错误（对齐 JS 修复版 ipcError 的 code 字段）。
++struct StreamError {
++    std::string message;
++    std::string code;
++};
++
++// 传输抽象：任意双向字节流（TCP/管道等）。read 返回字节数，0=EOF，-1=错误。
++class ByteStream {
++public:
++    virtual ~ByteStream() = default;
++    virtual int read(uint8_t* buf, int max) = 0;
++    virtual bool write(const uint8_t* data, size_t len) = 0;
++    virtual void close() = 0;
++};
++
++// CRC32（反射多项式 0xEDB88320，与 zlib 一致）
++inline uint32_t crc32(const uint8_t* data, size_t len) {
++    // C++11 魔法静态：线程安全的一次性初始化
++    static const std::vector<uint32_t> table = [] {
++        std::vector<uint32_t> t(256);
++        for (uint32_t i = 0; i < 256; i++) {
++            uint32_t c = i;
++            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
++            t[i] = c;
++        }
++        return t;
++    }();
++    uint32_t crc = 0xFFFFFFFFu;
++    for (size_t i = 0; i < len; i++) crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
++    return crc ^ 0xFFFFFFFFu;
++}
++
++inline uint32_t readLe32(const uint8_t* p) {
++    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
++           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
++}
++
++inline void writeLe32(uint8_t* p, uint32_t v) {
++    p[0] = static_cast<uint8_t>(v);
++    p[1] = static_cast<uint8_t>(v >> 8);
++    p[2] = static_cast<uint8_t>(v >> 16);
++    p[3] = static_cast<uint8_t>(v >> 24);
++}
++
++class MessageStream : public std::enable_shared_from_this<MessageStream> {
++public:
++    std::function<void(const std::vector<uint8_t>&)> onMessage;
++    std::function<void(const StreamError&)> onError;
++    std::function<void()> onSyncComplete;
++
++    // syncTimeoutMs：重同步握手超时（PROTOCOL.md §4.5），<=0 关闭。
++    MessageStream(std::shared_ptr<ByteStream> io, bool enableCRC = true,
++                  size_t maxBufferSize = 256 * 1024 * 1024, int64_t syncTimeoutMs = 3000)
++        : io_(std::move(io)), enableCRC_(enableCRC), maxBufferSize_(maxBufferSize),
++          syncTimeoutMs_(syncTimeoutMs) {}
++
++    ~MessageStream() {
++        close();
++        if (readThread_.joinable()) readThread_.join();
++    }
++
++    // 启动读循环（幂等）。必须先设置回调。
++    void start() {
++        bool expected = false;
++        if (!started_.compare_exchange_strong(expected, true)) return;
++        readThread_ = std::thread([this] { readLoop(); });
++    }
++
++    void close() {
++        closed_.store(true);
++        syncGeneration_.fetch_add(1);
++        {
++            std::lock_guard<std::mutex> lock(gateMu_);
++        }
++        gateCv_.notify_all(); // 唤醒门控中的发送方，使其以关闭失败
++        io_->close();
++    }
++
++    bool isClosed() const { return closed_.load(); }
++
++    // 发送一个完整帧（并发安全）。协议模式期间门控等待重同步完成（对齐 JS _syncGate）。
++    bool send(const uint8_t* data, size_t len) {
++        if (len > maxBufferSize_) return false;
++        {
++            std::unique_lock<std::mutex> lock(gateMu_);
++            gateCv_.wait(lock, [this] { return !protocolMode_.load() || closed_.load(); });
++        }
++        if (closed_.load()) return false;
++        return sendFrame(data, len);
++    }
++
++    bool send(const std::vector<uint8_t>& data) { return send(data.data(), data.size()); }
++
++    // 错误包（按正常帧封装的 EEEEEEEE+code）；不受重同步门控。
++    bool sendError(uint8_t code) {
++        uint8_t pkt[5] = {0xEE, 0xEE, 0xEE, 0xEE, code};
++        return sendFrame(pkt, 5);
++    }
++
++    // 裸协议帧（FFFFFFFF+长度+数据，无 CRC）
++    bool sendProtocolMessage(const std::string& data) {
++        std::vector<uint8_t> frame(8 + data.size());
++        writeLe32(frame.data(), 0xFFFFFFFFu);
++        writeLe32(frame.data() + 4, static_cast<uint32_t>(data.size()));
++        std::memcpy(frame.data() + 8, data.data(), data.size());
++        std::lock_guard<std::mutex> lock(sendMu_);
++        return io_->write(frame.data(), frame.size());
++    }
++
++private:
++    std::shared_ptr<ByteStream> io_;
++    bool enableCRC_;
++    size_t maxBufferSize_;
++    int64_t syncTimeoutMs_;
++    std::mutex sendMu_;
++    std::atomic<bool> started_{false};
++    std::atomic<bool> closed_{false};
++    std::thread readThread_;
++
++    // 重同步门控与计时状态（跨线程）
++    std::mutex gateMu_;
++    std::condition_variable gateCv_;
++    std::atomic<bool> protocolMode_{false};
++    std::atomic<uint64_t> syncGeneration_{0}; // 世代号：退出协议模式时递增作废旧计时
++
++    // 以下缓冲状态仅读线程访问
++    std::vector<uint8_t> buf_;
++    size_t head_ = 0; // 逻辑读游标：消费只前移游标，避免 O(n^2) 头部删除
++    long expectedLen_ = -1;
++
++    void emitError(const std::string& msg, const std::string& code) {
++        if (onError) onError(StreamError{msg, code});
++    }
++
++    // 直接写帧，不受重同步门控（错误包旁路用）。
++    bool sendFrame(const uint8_t* data, size_t len) {
++        size_t headerSize = enableCRC_ ? 8 : 4;
++        std::vector<uint8_t> frame(headerSize + len + (enableCRC_ ? 4 : 0));
++        writeLe32(frame.data(), static_cast<uint32_t>(len));
++        if (enableCRC_) writeLe32(frame.data() + 4, crc32(frame.data(), 4));
++        std::memcpy(frame.data() + headerSize, data, len);
++        if (enableCRC_) writeLe32(frame.data() + headerSize + len, crc32(data, len));
++        std::lock_guard<std::mutex> lock(sendMu_);
++        return io_->write(frame.data(), frame.size());
++    }
++
++    size_t bufLen() const { return buf_.size() - head_; }
++    const uint8_t* bufData() const { return buf_.data() + head_; }
++
++    void consume(size_t n) {
++        head_ += n;
++        if (head_ >= 1024 * 1024 || head_ >= bufLen()) {
++            buf_.erase(buf_.begin(), buf_.begin() + head_);
++            head_ = 0;
++        }
++    }
++
++    void clearBuf() {
++        buf_.clear();
++        head_ = 0;
++    }
++
++    // 在 64KB 窗口内扫描协议头，返回相对偏移；未找到返回 -1
++    ptrdiff_t findProtocolHeader() const {
++        size_t window = bufLen() < 64 * 1024 ? bufLen() : 64 * 1024;
++        if (window < 4) return -1;
++        const uint8_t* d = bufData();
++        for (size_t i = 0; i + 4 <= window; i++) {
++            if (readLe32(d + i) == 0xFFFFFFFFu) return static_cast<ptrdiff_t>(i);
++        }
++        return -1;
++    }
++
++    void reset() {
++        clearBuf();
++        expectedLen_ = -1;
++        protocolMode_.store(true);
++        uint64_t gen = syncGeneration_.fetch_add(1) + 1;
++        if (syncTimeoutMs_ > 0) {
++            std::weak_ptr<MessageStream> weak = weak_from_this();
++            std::thread([weak, gen] {
++                auto self = weak.lock();
++                if (self) self->syncWatch(gen);
++            }).detach();
++        }
++    }
++
++    // 退出协议模式：作废旧计时并唤醒门控中的发送方。
++    void exitProtocolMode() {
++        protocolMode_.store(false);
++        syncGeneration_.fetch_add(1);
++        {
++            std::lock_guard<std::mutex> lock(gateMu_);
++        }
++        gateCv_.notify_all();
++    }
++
++    // 重同步计时：超时仍未收到 RESET_CONFIRM 则以 ERESYNC_TIMEOUT 断链。
++    void syncWatch(uint64_t gen) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(syncTimeoutMs_));
++        {
++            std::lock_guard<std::mutex> lock(gateMu_);
++            if (gen != syncGeneration_.load() || !protocolMode_.load() || closed_.load()) return;
++            protocolMode_.store(false);
++            syncGeneration_.fetch_add(1);
++        }
++        gateCv_.notify_all();
++        emitError("resync handshake timeout", "ERESYNC_TIMEOUT");
++        close();
++    }
++
++    void readLoop() {
++        std::vector<uint8_t> tmp(65536);
++        for (;;) {
++            int n = io_->read(tmp.data(), static_cast<int>(tmp.size()));
++            if (n > 0) {
++                buf_.insert(buf_.end(), tmp.begin(), tmp.begin() + n);
++                processBuffer();
++            }
++            if (n <= 0) {
++                if (!closed_.load()) {
++                    if (n == 0) emitError("stream ended", "ECLOSED");
++                    else emitError("stream read error", "ESOCKET");
++                }
++                return;
++            }
++        }
++    }
++
++    void processBuffer() {
++        for (;;) {
++            if (bufLen() > maxBufferSize_) {
++                emitError("buffer overflow", "BUFFER_OVERFLOW");
++                sendError(ERR_BUFFER_OVERFLOW);
++                reset();
++                return;
++            }
++            if (protocolMode_.load()) {
++                // 扫描协议头，而不是整段丢弃（避免误丢 RESET_CONFIRM）
++                ptrdiff_t idx = findProtocolHeader();
++                if (idx >= 0) {
++                    consume(static_cast<size_t>(idx));
++                    if (bufLen() < 8) return; // 等待长度字段
++                    uint32_t length = readLe32(bufData() + 4);
++                    if (length > 50) {
++                        consume(8); // 伪头：跳过继续扫描
++                        continue;
++                    }
++                    if (bufLen() < 8 + length) return; // 协议消息未收全
++                    std::string text(reinterpret_cast<const char*>(bufData() + 8), length);
++                    consume(8 + length);
++                    // trim
++                    size_t b = text.find_first_not_of(" \t\n\r");
++                    size_t e = text.find_last_not_of(" \t\n\r");
++                    std::string trimmed = (b == std::string::npos) ? "" : text.substr(b, e - b + 1);
++                    if (trimmed == "RESET_CONFIRM") {
++                        exitProtocolMode();
++                        clearBuf();
++                        if (onSyncComplete) onSyncComplete();
++                    }
++                    continue;
++                }
++                // 窗口内无协议头：丢弃已扫描部分，保留尾部 3 字节（可能半截头）
++                size_t keep = bufLen() < 3 ? bufLen() : 3;
++                consume(bufLen() - keep);
++                return;
++            }
++
++            size_t headerSize = enableCRC_ ? 8 : 4;
++            if (expectedLen_ < 0) {
++                if (bufLen() < headerSize) return;
++                uint32_t length = readLe32(bufData());
++                if (enableCRC_) {
++                    uint32_t expected = readLe32(bufData() + 4);
++                    if (crc32(bufData(), 4) != expected) {
++                        sendError(ERR_LENGTH_CRC_FAILED);
++                        emitError("length header CRC check failed", "LENGTH_CRC_FAILED");
++                        reset();
++                        return;
++                    }
++                }
++                // 长度头强制校验：0 或超限视为坏帧（CRC 合法也可能是伪造/损坏的长度）
++                if (length == 0 || static_cast<uint64_t>(length) > maxBufferSize_) {
++                    uint8_t code = static_cast<uint64_t>(length) > maxBufferSize_
++                                       ? ERR_BUFFER_OVERFLOW : ERR_LENGTH_CRC_FAILED;
++                    sendError(code);
++                    emitError("invalid frame length " + std::to_string(length), "BAD_LENGTH");
++                    reset();
++                    return;
++                }
++                expectedLen_ = static_cast<long>(length);
++                consume(headerSize);
++            }
++
++            size_t totalSize = static_cast<size_t>(expectedLen_) + (enableCRC_ ? 4 : 0);
++            if (bufLen() < totalSize) return;
++            std::vector<uint8_t> data(bufData(), bufData() + expectedLen_);
++            if (enableCRC_) {
++                uint32_t expected = readLe32(bufData() + expectedLen_);
++                if (crc32(data.data(), data.size()) != expected) {
++                    sendError(ERR_MESSAGE_CRC_FAILED);
++                    emitError("message CRC check failed", "MESSAGE_CRC_FAILED");
++                    reset();
++                    return;
++                }
++            }
++            consume(totalSize);
++            expectedLen_ = -1;
++            // 错误包可能 reset 清空缓冲区，故先消费再分发
++            if (data.size() == 5 && data[0] == 0xEE && data[1] == 0xEE && data[2] == 0xEE && data[3] == 0xEE) {
++                emitError("peer reported error packet", "ERESYNC");
++                reset();
++                sendProtocolMessage("RESET_CONFIRM");
++                exitProtocolMode();
++            } else if (onMessage) {
++                onMessage(data);
++            }
++            if (protocolMode_.load()) return;
++        }
++    }
++};
++
++} // namespace ipc
+\ No newline at end of file
+diff --git a/tools/llama-ipc/include/ipc/rpc_protocol.hpp b/tools/llama-ipc/include/ipc/rpc_protocol.hpp
+new file mode 100644
+index 0000000..0faea8a
+--- /dev/null
++++ b/tools/llama-ipc/include/ipc/rpc_protocol.hpp
+@@ -0,0 +1,728 @@
++// RpcProtocol 消息层：请求/响应/事件，与 RpcProtocol.js 线格式兼容。
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <random>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "json.hpp"
++#include "message_stream.hpp"
++
++namespace ipc {
++
++constexpr uint8_t TYPE_REQUEST = 0;
++constexpr uint8_t TYPE_RESPONSE = 1;
++constexpr uint8_t TYPE_EVENT = 2;
++constexpr uint8_t TYPE_PING = 3;
++constexpr uint8_t TYPE_PONG = 4;
++constexpr uint8_t TYPE_HELLO = 5;
++constexpr uint8_t TYPE_HELLO_ACK = 6;
++
++constexpr uint8_t CONTENT_TEXT = 0;
++constexpr uint8_t CONTENT_JSON = 1;
++constexpr uint8_t CONTENT_BINARY = 2;
++
++// 线协议版本（HELLO 协商用）。
++constexpr double PROTOCOL_VERSION = 1.0;
++
++inline int64_t nowMs() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++               std::chrono::system_clock::now().time_since_epoch())
++        .count();
++}
++
++// RPC 错误：remote=true 时 error 携带对端原始 error 值（对齐 JS reject(response.error)）；
++// code 为错误码（如 ETIMEDOUT/EREMOTE）。
++class RpcException : public std::runtime_error {
++public:
++    Json error;
++    bool remote;
++    std::string code;
++
++    explicit RpcException(const std::string& msg, std::string code = "")
++        : std::runtime_error(msg), remote(false), code(std::move(code)) {}
++    explicit RpcException(Json remoteValue)
++        : std::runtime_error("rpc error: " + remoteValue.dump()), error(std::move(remoteValue)), remote(true), code("EREMOTE") {}
++};
++
++// 服务端方法处理器：抛 std::runtime_error 转为 {"error": ...} 响应。
++using Handler = std::function<Json(const std::vector<Json>&)>;
++
++class RpcProtocol {
++public:
++    // 包装消息流（默认心跳 5s/15s，不鉴权）：先注册回调再启动读循环，避免早到消息丢失。
++    explicit RpcProtocol(std::shared_ptr<MessageStream> ms)
++        : RpcProtocol(std::move(ms), 5000, 15000, "", "") {}
++
++    // heartbeatIntervalMs <=0 关闭心跳；requiredToken 非空时未通过 HELLO 鉴权的请求被拒绝。
++    RpcProtocol(std::shared_ptr<MessageStream> ms, int64_t heartbeatIntervalMs, int64_t heartbeatTimeoutMs,
++                std::string authToken, std::string requiredToken)
++        : state_(std::make_shared<State>()), authToken_(std::move(authToken)), ms_(std::move(ms)) {
++        state_->requiredToken = std::move(requiredToken);
++        // v1.1.2：未显式传 token 时回退环境变量 IPC_TOKEN（Node 主进程注入）
++        if (authToken_.empty()) {
++            if (const char* env = std::getenv("IPC_TOKEN")) {
++                if (*env) authToken_ = env;
++            }
++        }
++        // v1.1.3：区分服务端校验位与客户端握手完成，否则客户端会把自己当作已鉴权而跳过 HELLO
++        state_->authenticated.store(state_->requiredToken.empty() && authToken_.empty());
++        state_->lastReceived.store(nowMs());
++        auto state = state_;
++        auto msCopy = ms_;
++        ms_->onMessage = [state, msCopy](const std::vector<uint8_t>& data) { handleMessage(data, state, msCopy); };
++        ms_->onError = [state](const StreamError& e) {
++            rejectAll(state, "Request failed: " + e.message, e.code);
++            std::lock_guard<std::mutex> lock(state->mu);
++            if (state->onError) state->onError(e);
++        };
++        ms_->start();
++        if (heartbeatIntervalMs > 0) {
++            std::thread([state, msCopy, heartbeatIntervalMs, heartbeatTimeoutMs] {
++                heartbeatLoop(state, msCopy, heartbeatIntervalMs, heartbeatTimeoutMs);
++            }).detach();
++        }
++    }
++
++    ~RpcProtocol() { close(); }
++
++    // 默认 RPC 超时（毫秒），对齐 JS 修复版 15s；0 表示关闭。
++    void setDefaultTimeoutMs(int64_t ms) { defaultTimeoutMs_.store(ms); }
++    int64_t defaultTimeoutMs() const { return defaultTimeoutMs_.load(); }
++
++    void registerMethod(const std::string& name, Handler h) {
++        std::lock_guard<std::mutex> lock(state_->mu);
++        state_->handlers[name] = std::move(h);
++    }
++
++    void onEvent(std::function<void(uint8_t, Json)> cb) {
++        std::lock_guard<std::mutex> lock(state_->mu);
++        state_->onEvent = std::move(cb);
++    }
++
++    void onError(std::function<void(const StreamError&)> cb) {
++        std::lock_guard<std::mutex> lock(state_->mu);
++        state_->onError = std::move(cb);
++    }
++
++    // 发送 JSON 请求并阻塞等待响应；对端错误响应抛 RpcException(remote=true)。
++    // timeoutMs：-1 用默认超时，0 关闭超时；超时抛 RpcException(code="ETIMEDOUT")，对齐 JS 修复版。
++    Json sendRequest(const std::string& method, Json params = Json::null(), const std::string& to = "",
++                     int64_t timeoutMs = -1) {
++        ensureAuth();
++        std::string id = newUUID();
++        auto pending = std::make_shared<Pending>();
++        {
++            std::lock_guard<std::mutex> lock(state_->mu);
++            state_->pending[id] = pending;
++        }
++        Json payload = Json::object();
++        payload.set("method", Json::ofStr(method));
++        payload.set("params", std::move(params));
++        if (!to.empty()) payload.set("to", Json::ofStr(to));
++        std::string body = payload.dump();
++        if (!ms_->send(buildMessage(TYPE_REQUEST, CONTENT_JSON, id,
++                                    reinterpret_cast<const uint8_t*>(body.data()), body.size()))) {
++            removePending(id);
++            throw RpcException("send failed");
++        }
++        return waitResult(id, pending, method, timeoutMs);
++    }
++
++    // 二进制请求：handler 实参为 [Bytes(data), ...args]；timeoutMs 语义同 sendRequest。
++    Json sendRequestBinary(const std::string& method, const std::vector<uint8_t>& data,
++                           const std::vector<Json>& args = {}, int64_t timeoutMs = -1) {
++        ensureAuth();
++        std::string id = newUUID();
++        auto pending = std::make_shared<Pending>();
++        {
++            std::lock_guard<std::mutex> lock(state_->mu);
++            state_->pending[id] = pending;
++        }
++        std::vector<uint8_t> body = encodeBinaryRequest(method, data, args);
++        if (!ms_->send(buildMessage(TYPE_REQUEST, CONTENT_BINARY, id, body.data(), body.size()))) {
++            removePending(id);
++            throw RpcException("send failed");
++        }
++        return waitResult(id, pending, method, timeoutMs);
++    }
++
++    // 单向事件
++    bool sendText(const std::string& text) {
++        return ms_->send(buildMessage(TYPE_EVENT, CONTENT_TEXT, newUUID(),
++                                      reinterpret_cast<const uint8_t*>(text.data()), text.size()));
++    }
++
++    bool sendJson(const Json& value) {
++        std::string body = value.dump();
++        return ms_->send(buildMessage(TYPE_EVENT, CONTENT_JSON, newUUID(),
++                                      reinterpret_cast<const uint8_t*>(body.data()), body.size()));
++    }
++
++    bool sendBinary(const std::vector<uint8_t>& data) {
++        return ms_->send(buildMessage(TYPE_EVENT, CONTENT_BINARY, newUUID(), data.data(), data.size()));
++    }
++
++    // 销毁：拒绝所有 pending 并关闭流。
++    void close() {
++        bool expected = false;
++        if (!state_->closed.compare_exchange_strong(expected, true)) return;
++        rejectAll(state_, "RPC Protocol destroyed");
++        ms_->close();
++    }
++
++    // ---- v1.1: HELLO 握手 ----
++
++    // ---- v1.1.3: 自动握手（P2） ----
++
++    // 首个业务请求前自动 HELLO：仅客户端（requiredToken 为空且持有 token）生效；锁内只握手一次。
++    void ensureAuth() {
++        if (!state_->requiredToken.empty() || authToken_.empty()) return;
++        if (state_->authenticated.load() || state_->authSent.load()) return;
++        std::lock_guard<std::mutex> lock(state_->authMu);
++        if (state_->authenticated.load() || state_->authSent.load()) return;
++        hello();
++        state_->authSent.store(true);
++    }
++
++    // 是否已完成（或被跳过）自动握手。
++    bool authSent() const { return state_->authSent.load() || state_->authenticated.load(); }
++
++    // 发起 HELLO 握手；ACK error → EAUTH，版本不符 → EVERSION。timeoutMs 语义同 sendRequest。
++    Json hello(int64_t timeoutMs = -1) {
++        std::string id = newUUID();
++        auto pending = std::make_shared<Pending>();
++        {
++            std::lock_guard<std::mutex> lock(state_->mu);
++            state_->pending[id] = pending;
++        }
++        Json payload = Json::object().set("version", Json::ofNum(PROTOCOL_VERSION));
++        payload.set("caps", capsJson(state_->capabilities));
++        payload.set("impl", Json::ofStr(state_->implName));
++        if (!authToken_.empty()) payload.set("token", Json::ofStr(authToken_));
++        std::string body = payload.dump();
++        if (!ms_->send(buildMessage(TYPE_HELLO, CONTENT_JSON, id,
++                                    reinterpret_cast<const uint8_t*>(body.data()), body.size()))) {
++            removePending(id);
++            throw RpcException("send failed");
++        }
++        return waitResult(id, pending, "hello", timeoutMs);
++    }
++
++    // ---- v1.1.2: 能力协商（PROTOCOL.md §8.4） ----
++    std::vector<std::string> capabilities() const { return state_->capabilities; }
++    std::string peerCapabilities() const { return state_->peerCapabilities; }
++    std::string serverCapabilities() const { return state_->serverCapabilities; }
++    std::string heartbeatDisabledReason() const { return state_->heartbeatReason; }
++
++    void setCapabilities(const std::vector<std::string>& caps, const std::string& implName = "") {
++        state_->capabilities = caps;
++        if (!implName.empty()) state_->implName = implName;
++    }
++
++    static Json capsJson(const std::vector<std::string>& caps) {
++        std::vector<Json> items;
++        for (const auto& c : caps) items.push_back(Json::ofStr(c));
++        return Json::ofArr(std::move(items));
++    }
++
++    static std::vector<std::string> readCaps(const Json& content) {
++        std::vector<std::string> out;
++        const Json* caps = content.find("caps");
++        if (!caps || caps->type != Json::Type::Arr) return out;
++        for (const auto& item : caps->arr) {
++            if (item.type == Json::Type::Str) out.push_back(item.str);
++        }
++        return out;
++    }
++
++    static bool hasPing(const std::vector<std::string>& caps) {
++        for (const auto& c : caps) if (c == "ping") return true;
++        return false;
++    }
++
++private:
++    struct Pending {
++        std::mutex mu;
++        std::condition_variable cv;
++        bool done = false;
++        Json value;
++        std::unique_ptr<RpcException> err;
++    };
++
++    struct State {
++        std::mutex mu;
++        std::map<std::string, Handler> handlers;
++        std::map<std::string, std::shared_ptr<Pending>> pending;
++        std::function<void(uint8_t, Json)> onEvent;
++        std::function<void(const StreamError&)> onError;
++        // ---- v1.1: 心跳与 HELLO 握手（PROTOCOL.md §8.1/§8.2） ----
++        std::atomic<bool> closed{false};
++        std::atomic<bool> authenticated{true};
++        std::atomic<int64_t> lastReceived{0};
++        std::string requiredToken;
++        // ---- v1.1.2: 能力协商（PROTOCOL.md §8.4） ----
++        std::vector<std::string> capabilities{"ping", "binary", "event"};
++        std::string implName{"cpp"};
++        std::string peerCapabilities;   // 逗号分隔；空 = 旧实现（未声明）
++        std::string serverCapabilities; // 客户端侧记录 HELLO_ACK 的 caps
++        std::atomic<bool> heartbeatDisabled{false};
++        std::string heartbeatReason;
++        std::atomic<int> unauthorizedHits{0};
++        // ---- v1.1.3: 首个业务请求前自动握手（P2） ----
++        std::atomic<bool> authSent{false};
++        std::mutex authMu;
++    };
++
++    std::shared_ptr<State> state_;
++    std::atomic<int64_t> defaultTimeoutMs_{15000};
++    std::string authToken_;
++    std::shared_ptr<MessageStream> ms_; // 最后声明：析构时先停读线程
++
++    void removePending(const std::string& id) {
++        std::lock_guard<std::mutex> lock(state_->mu);
++        state_->pending.erase(id);
++    }
++
++    Json waitResult(const std::string& id, std::shared_ptr<Pending> pending, const std::string& method,
++                    int64_t timeoutMs) {
++        int64_t effective = timeoutMs < 0 ? defaultTimeoutMs_.load() : timeoutMs;
++        Json value;
++        std::unique_ptr<RpcException> err;
++        {
++            std::unique_lock<std::mutex> lock(pending->mu);
++            if (effective > 0) {
++                if (!pending->cv.wait_for(lock, std::chrono::milliseconds(effective),
++                                          [&] { return pending->done; })) {
++                    // 超时：先移除 pending 再抛错，避免迟到响应写入已废弃的 pending
++                    lock.unlock();
++                    removePending(id);
++                    throw RpcException("RPC timeout after " + std::to_string(effective) + "ms: " + method,
++                                       "ETIMEDOUT");
++                }
++            } else {
++                pending->cv.wait(lock, [&] { return pending->done; });
++            }
++            value = std::move(pending->value);
++            err = std::move(pending->err);
++        } // 先释放 pending 锁再取 state 锁，避免与 rejectAll 的锁序形成环
++        removePending(id);
++        if (err) throw std::move(*err);
++        return value;
++    }
++
++    static void rejectAll(const std::shared_ptr<State>& state, const std::string& msg,
++                          const std::string& code = "") {
++        std::lock_guard<std::mutex> lock(state->mu);
++        for (auto& [id, p] : state->pending) {
++            std::lock_guard<std::mutex> pl(p->mu);
++            p->err = std::make_unique<RpcException>(msg, code);
++            p->done = true;
++            p->cv.notify_all();
++        }
++        state->pending.clear();
++    }
++
++    // 心跳节拍：静默超过 timeout 以 EHEARTBEAT 结算全部 pending 并断链；否则按间隔发 PING。
++    static void heartbeatLoop(const std::shared_ptr<State>& state, const std::shared_ptr<MessageStream>& ms,
++                              int64_t intervalMs, int64_t timeoutMs) {
++        for (;;) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(intervalMs));
++            if (state->closed.load()) return;
++            if (state->heartbeatDisabled.load()) return;   // v1.1.2：能力协商停用心跳
++            int64_t silent = nowMs() - state->lastReceived.load();
++            if (timeoutMs > 0 && silent >= timeoutMs) {
++                std::string msg = "heartbeat timeout: no data for " + std::to_string(silent) + "ms";
++                rejectAll(state, msg, "EHEARTBEAT");
++                {
++                    std::lock_guard<std::mutex> lock(state->mu);
++                    if (state->onError) state->onError(StreamError{msg, "EHEARTBEAT"});
++                }
++                bool expected = false;
++                if (state->closed.compare_exchange_strong(expected, true)) ms->close();
++                return;
++            }
++            if (silent >= intervalMs) {
++                ms->send(buildMessage(TYPE_PING, CONTENT_TEXT, newUUID(),
++                                      reinterpret_cast<const uint8_t*>(""), 0));
++            }
++        }
++    }
++
++    static void deliver(const std::shared_ptr<Pending>& p, Json value, std::unique_ptr<RpcException> err) {
++        std::lock_guard<std::mutex> lock(p->mu);
++        p->value = std::move(value);
++        p->err = std::move(err);
++        p->done = true;
++        p->cv.notify_all();
++    }
++
++    static void handleMessage(const std::vector<uint8_t>& data, const std::shared_ptr<State>& state,
++                              const std::shared_ptr<MessageStream>& ms) {
++        if (data.size() < 18) return;
++        uint8_t msgType = data[0];
++        uint8_t contentType = data[1];
++        if (msgType > 6) return;
++        std::string id = bytesToUUID(data.data() + 2);
++        const uint8_t* payload = data.data() + 18;
++        size_t payloadLen = data.size() - 18;
++        state->lastReceived.store(nowMs()); // 任何入站消息都刷新心跳基准
++
++        Json content;
++        try {
++            content = deserialize(contentType, payload, payloadLen);
++        } catch (...) {
++            // 畸形 REQUEST 尽量回错误响应，避免调用方永久等待（对齐 JS 修复版）
++            if (msgType == TYPE_REQUEST) {
++                sendErrorResponse(ms, id, "Invalid request payload");
++            }
++            return; // 解析失败：丢弃，不影响后续消息
++        }
++
++        if (msgType == TYPE_REQUEST) {
++            if (!state->requiredToken.empty() && !state->authenticated.load()) {
++                sendErrorResponse(ms, id, "Unauthorized");
++                // v1.1.2：回错误但不断链（允许随后 HELLO 重试）；连续 5 次才断开
++                if (state->unauthorizedHits.fetch_add(1) >= 4) {
++                    bool expected = false;
++                    if (state->closed.compare_exchange_strong(expected, true)) ms->close();
++                }
++                return;
++            }
++            std::vector<uint8_t> raw(payload, payload + payloadLen);
++            std::thread([state, ms, id, contentType, content, raw]() mutable {
++                handleRequest(id, contentType, content, raw, state, ms);
++            }).detach();
++        } else if (msgType == TYPE_RESPONSE) {
++            std::shared_ptr<Pending> p;
++            {
++                std::lock_guard<std::mutex> lock(state->mu);
++                auto it = state->pending.find(id);
++                if (it != state->pending.end()) {
++                    p = it->second;
++                    state->pending.erase(it);
++                }
++            }
++            if (p) {
++                const Json* ev = content.find("error");
++                if (content.type == Json::Type::Obj && ev && ev->isTruthy()) {
++                    deliver(p, Json::null(), std::make_unique<RpcException>(*ev));
++                } else {
++                    deliver(p, std::move(content), nullptr);
++                }
++            }
++        } else if (msgType == TYPE_EVENT) {
++            if (!state->requiredToken.empty() && !state->authenticated.load()) return; // 未鉴权事件直接丢弃
++            std::lock_guard<std::mutex> lock(state->mu);
++            if (state->onEvent) state->onEvent(contentType, std::move(content));
++        } else if (msgType == TYPE_PING) {
++            ms->send(buildMessage(TYPE_PONG, CONTENT_TEXT, id,
++                                  reinterpret_cast<const uint8_t*>(""), 0));
++        } else if (msgType == TYPE_PONG) {
++            // 仅刷新 lastReceived（上面已做）
++        } else if (msgType == TYPE_HELLO) {
++            handleHello(id, content, state, ms);
++        } else if (msgType == TYPE_HELLO_ACK) {
++            std::shared_ptr<Pending> p;
++            {
++                std::lock_guard<std::mutex> lock(state->mu);
++                auto it = state->pending.find(id);
++                if (it != state->pending.end()) {
++                    p = it->second;
++                    state->pending.erase(it);
++                }
++            }
++            if (p) deliverHelloAck(p, content, state);
++        }
++    }
++
++    // 服务端 HELLO 处理：版本/token 校验，失败回 error ACK 后断链。
++    static void handleHello(const std::string& id, const Json& content, const std::shared_ptr<State>& state,
++                            const std::shared_ptr<MessageStream>& ms) {
++        Json ack = Json::object().set("version", Json::ofNum(PROTOCOL_VERSION));
++        bool ok = false;
++        if (content.type == Json::Type::Obj) {
++            const Json* v = content.find("version");
++            if (!v || v->type != Json::Type::Num || v->number != PROTOCOL_VERSION) {
++                ack.set("error", Json::ofStr("Unsupported protocol version"));
++            } else if (!state->requiredToken.empty()) {
++                const Json* t = content.find("token");
++                if (!t || t->type != Json::Type::Str || t->str != state->requiredToken) {
++                    ack.set("error", Json::ofStr("Unauthorized"));
++                } else {
++                    state->authenticated.store(true);
++                    ack.set("ok", Json::ofBool(true));
++                    ok = true;
++                }
++            } else {
++                state->authenticated.store(true);
++                // v1.1.2：能力协商
++                auto peer = readCaps(content);
++                std::string peerJoined;
++                for (const auto& c : peer) peerJoined += (peerJoined.empty() ? "" : ",") + c;
++                state->peerCapabilities = peerJoined;
++                if (!peer.empty() && !hasPing(peer)) {
++                    const Json* impl = content.find("impl");
++                    std::string implName = (impl && impl->type == Json::Type::Str) ? impl->str : "unknown";
++                    state->heartbeatDisabled.store(true);
++                    state->heartbeatReason = "peer " + implName + " declares no 'ping' capability";
++                }
++                ack.set("ok", Json::ofBool(true));
++                ack.set("caps", capsJson(state->capabilities));
++                ack.set("impl", Json::ofStr(state->implName));
++                ok = true;
++            }
++        } else {
++            ack.set("error", Json::ofStr("Invalid hello payload"));
++        }
++        std::string body = ack.dump();
++        ms->send(buildMessage(TYPE_HELLO_ACK, CONTENT_JSON, id,
++                              reinterpret_cast<const uint8_t*>(body.data()), body.size()));
++        if (!ok) {
++            // v1.1.2：先让 ack 刷到对端再断链
++            std::thread([state, ms]() {
++                std::this_thread::sleep_for(std::chrono::milliseconds(300));
++                bool expected = false;
++                if (state->closed.compare_exchange_strong(expected, true)) ms->close();
++            }).detach();
++        }
++    }
++
++    // 客户端 HELLO_ACK 解析：error → EAUTH，版本不符 → EVERSION。
++    static void deliverHelloAck(const std::shared_ptr<Pending>& p, const Json& content,
++                                const std::shared_ptr<State>& state) {
++        if (content.type != Json::Type::Obj) {
++            deliver(p, Json::null(), std::make_unique<RpcException>("Invalid hello ack payload", "EAUTH"));
++            return;
++        }
++        const Json* ev = content.find("error");
++        if (ev && ev->isTruthy()) {
++            std::string msg = ev->type == Json::Type::Str ? ev->str : ev->dump();
++            deliver(p, Json::null(), std::make_unique<RpcException>(msg, "EAUTH"));
++            return;
++        }
++        const Json* v = content.find("version");
++        if (!v || v->type != Json::Type::Num || v->number != PROTOCOL_VERSION) {
++            deliver(p, Json::null(), std::make_unique<RpcException>("Unsupported protocol version", "EVERSION"));
++            return;
++        }
++        // v1.1.2：记录服务端能力；服务端不支持 PING 则本端停用心跳
++        auto caps = readCaps(content);
++        std::string joined;
++        for (const auto& c : caps) joined += (joined.empty() ? "" : ",") + c;
++        state->serverCapabilities = joined;
++        if (!caps.empty() && !hasPing(caps)) {
++            state->heartbeatDisabled.store(true);
++            state->heartbeatReason = "server declares no 'ping' capability";
++        }
++        deliver(p, content, nullptr);
++    }
++
++    static void sendErrorResponse(const std::shared_ptr<MessageStream>& ms, const std::string& id,
++                                  const std::string& msg) {
++        std::string body = Json::object().set("error", Json::ofStr(msg)).dump();
++        ms->send(buildMessage(TYPE_RESPONSE, CONTENT_JSON, id,
++                              reinterpret_cast<const uint8_t*>(body.data()), body.size()));
++    }
++
++    static void handleRequest(const std::string& id, uint8_t contentType, const Json& content,
++                              const std::vector<uint8_t>& raw, const std::shared_ptr<State>& state,
++                              const std::shared_ptr<MessageStream>& ms) {
++        std::string method;
++        std::vector<Json> args;
++        if (contentType == CONTENT_BINARY) {
++            if (!decodeBinaryRequest(raw, method, args)) {
++                sendErrorResponse(ms, id, "Invalid request payload: bad binary request");
++                return;
++            }
++        } else {
++            if (content.type != Json::Type::Obj) {
++                sendErrorResponse(ms, id, "Invalid request payload: not an object");
++                return;
++            }
++            const Json* m = content.find("method");
++            if (!m || m->type != Json::Type::Str) {
++                sendErrorResponse(ms, id, "Invalid request payload: method missing");
++                return;
++            }
++            method = m->str;
++            const Json* params = content.find("params");
++            args = expandParams(params ? *params : Json::null());
++        }
++        if (method.empty()) {
++            sendErrorResponse(ms, id, "Invalid request payload: method missing");
++            return;
++        }
++
++        Handler handler;
++        {
++            std::lock_guard<std::mutex> lock(state->mu);
++            auto it = state->handlers.find(method);
++            if (it != state->handlers.end()) handler = it->second;
++        }
++
++        uint8_t respType;
++        std::vector<uint8_t> respBody;
++        if (!handler) {
++            respType = CONTENT_JSON;
++            std::string body = Json::object().set("error", Json::ofStr("Method not found: " + method)).dump();
++            respBody.assign(body.begin(), body.end());
++        } else {
++            try {
++                Json result = handler(args);
++                serializeResponse(result, respType, respBody);
++            } catch (const std::exception& e) {
++                respType = CONTENT_JSON;
++                std::string body = Json::object().set("error", Json::ofStr(e.what())).dump();
++                respBody.assign(body.begin(), body.end());
++            }
++        }
++        ms->send(buildMessage(TYPE_RESPONSE, respType, id, respBody.data(), respBody.size()));
++    }
++
++    // ---- 序列化辅助 ----
++
++    static Json deserialize(uint8_t contentType, const uint8_t* payload, size_t len) {
++        std::string text(reinterpret_cast<const char*>(payload), len);
++        switch (contentType) {
++            case CONTENT_TEXT: return Json::ofStr(std::move(text));
++            case CONTENT_JSON: return Json::parse(text);
++            case CONTENT_BINARY: return Json::ofBytes(std::vector<uint8_t>(payload, payload + len));
++            default: throw std::runtime_error("unknown content type");
++        }
++    }
++
++    static void serializeResponse(const Json& v, uint8_t& type, std::vector<uint8_t>& body) {
++        switch (v.type) {
++            case Json::Type::Null:
++                type = CONTENT_JSON;
++                body = {'n', 'u', 'l', 'l'};
++                break;
++            case Json::Type::Str:
++                type = CONTENT_TEXT;
++                body.assign(v.str.begin(), v.str.end());
++                break;
++            case Json::Type::Bytes:
++                type = CONTENT_BINARY;
++                body = v.bytes;
++                break;
++            default: {
++                type = CONTENT_JSON;
++                std::string s = v.dump();
++                body.assign(s.begin(), s.end());
++                break;
++            }
++        }
++    }
++
++    static std::vector<Json> expandParams(const Json& params) {
++        if (params.type == Json::Type::Null) return {};
++        if (params.type == Json::Type::Arr) return params.arr;
++        return {params};
++    }
++
++    static std::vector<uint8_t> buildMessage(uint8_t msgType, uint8_t contentType, const std::string& id,
++                                             const uint8_t* payload, size_t len) {
++        std::vector<uint8_t> msg(18 + len);
++        msg[0] = msgType;
++        msg[1] = contentType;
++        auto idBytes = uuidToBytes(id);
++        std::memcpy(msg.data() + 2, idBytes.data(), 16);
++        std::memcpy(msg.data() + 18, payload, len);
++        return msg;
++    }
++
++    static void writeBe32(std::vector<uint8_t>& out, uint32_t v) {
++        out.push_back(static_cast<uint8_t>(v >> 24));
++        out.push_back(static_cast<uint8_t>(v >> 16));
++        out.push_back(static_cast<uint8_t>(v >> 8));
++        out.push_back(static_cast<uint8_t>(v));
++    }
++
++    static uint32_t readBe32(const uint8_t* p) {
++        return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
++               (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
++    }
++
++    // [methodLen u32BE][method][paramsLen u32BE][paramsJSON][binary]
++    static std::vector<uint8_t> encodeBinaryRequest(const std::string& method, const std::vector<uint8_t>& data,
++                                                    const std::vector<Json>& args) {
++        std::string paramsJson = Json::ofArr(args).dump();
++        std::vector<uint8_t> out;
++        writeBe32(out, static_cast<uint32_t>(method.size()));
++        out.insert(out.end(), method.begin(), method.end());
++        writeBe32(out, static_cast<uint32_t>(paramsJson.size()));
++        out.insert(out.end(), paramsJson.begin(), paramsJson.end());
++        out.insert(out.end(), data.begin(), data.end());
++        return out;
++    }
++
++    static bool decodeBinaryRequest(const std::vector<uint8_t>& raw, std::string& method, std::vector<Json>& args) {
++        if (raw.size() < 4) return false;
++        uint32_t methodLen = readBe32(raw.data());
++        if (raw.size() < 4 + methodLen + 4) return false;
++        method.assign(reinterpret_cast<const char*>(raw.data() + 4), methodLen);
++        size_t off = 4 + methodLen;
++        uint32_t paramsLen = readBe32(raw.data() + off);
++        if (raw.size() < off + 4 + paramsLen) return false;
++        try {
++            Json params = Json::parse(std::string(reinterpret_cast<const char*>(raw.data() + off + 4), paramsLen));
++            args.clear();
++            args.push_back(Json::ofBytes(std::vector<uint8_t>(raw.begin() + off + 4 + paramsLen, raw.end())));
++            if (params.type == Json::Type::Arr) {
++                for (auto& p : params.arr) args.push_back(std::move(p));
++            }
++            return true;
++        } catch (...) {
++            return false;
++        }
++    }
++
++    // ---- UUID（RFC 4122 大端字节序）----
++
++    static std::string newUUID() {
++        static std::mutex mu;
++        static std::mt19937_64 rng(std::random_device{}());
++        std::lock_guard<std::mutex> lock(mu);
++        uint64_t a = rng(), b = rng();
++        uint8_t bytes[16];
++        std::memcpy(bytes, &a, 8);
++        std::memcpy(bytes + 8, &b, 8);
++        bytes[6] = (bytes[6] & 0x0f) | 0x40;
++        bytes[8] = (bytes[8] & 0x3f) | 0x80;
++        return bytesToUUID(bytes);
++    }
++
++    static std::vector<uint8_t> uuidToBytes(const std::string& id) {
++        std::string hex;
++        for (char c : id) if (c != '-') hex += c;
++        std::vector<uint8_t> out(16);
++        for (int i = 0; i < 16; i++) {
++            out[i] = static_cast<uint8_t>(std::stoul(hex.substr(i * 2, 2), nullptr, 16));
++        }
++        return out;
++    }
++
++    static std::string bytesToUUID(const uint8_t* b) {
++        char buf[37];
++        snprintf(buf, sizeof(buf),
++                 "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
++                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
++                 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
++        return std::string(buf);
++    }
++};
++
++} // namespace ipc
+\ No newline at end of file
+diff --git a/tools/llama-ipc/main.cpp b/tools/llama-ipc/main.cpp
+new file mode 100644
+index 0000000..7013211
+--- /dev/null
++++ b/tools/llama-ipc/main.cpp
+@@ -0,0 +1,932 @@
++// llama-ipc: 无端口 LLM 服务端。
++//
++// 传输层可为 stdin/stdout（默认）、Unix domain socket、Windows 命名管道。
++// 帧层与 RPC 层直接复用 ipcprotocol (https://github.com/error1983/ipcprotocol)
++// 的 C++ 实现（include/ipc/*.hpp），线格式与其 PROTOCOL.md 完全一致。
++//
++// 与 llama.cpp 主线的关系：本工具只依赖公开 C API（llama.h），不改动 libllama，
++// 因此可以任意 rebase 到更新的 llama.cpp 而不产生冲突。
++
++#include "llama.h"
++#include "chat.h"   // common: 完整 Jinja 聊天模板（含 chat_template_kwargs / enable_thinking）
++
++#include "ipc/message_stream.hpp"
++#include "ipc/rpc_protocol.hpp"
++
++#include <atomic>
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <map>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <fcntl.h>
++#include <io.h>
++#else
++#include <errno.h>
++#include <signal.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++#endif
++
++// -----------------------------------------------------------------------------
++// 传输层：任意双向字节流（对齐 ipc::ByteStream）
++// -----------------------------------------------------------------------------
++
++// fd / HANDLE 之上的一层薄封装。stdin/stdout 与 socket 走同一套代码。
++class RawByteStream : public ipc::ByteStream {
++public:
++    RawByteStream(int rfd, int wfd) : rfd_(rfd), wfd_(wfd) {}
++
++    int read(uint8_t * buf, int max) override {
++        for (;;) {
++#ifdef _WIN32
++            const int n = _read(rfd_, buf, max);
++#else
++            const ssize_t n = ::read(rfd_, buf, static_cast<size_t>(max));
++#endif
++            if (n < 0) {
++#ifndef _WIN32
++                if (errno == EINTR) continue;
++#endif
++                return -1;
++            }
++            return static_cast<int>(n);
++        }
++    }
++
++    bool write(const uint8_t * data, size_t len) override {
++        size_t off = 0;
++        while (off < len) {
++#ifdef _WIN32
++            const int n = _write(wfd_, data + off, static_cast<unsigned>(len - off));
++#else
++            const ssize_t n = ::write(wfd_, data + off, len - off);
++#endif
++            if (n < 0) {
++#ifndef _WIN32
++                if (errno == EINTR) continue;
++#endif
++                return false;
++            }
++            if (n == 0) return false;
++            off += static_cast<size_t>(n);
++        }
++        return true;
++    }
++
++    void close() override {
++        if (closed_.exchange(true)) return;
++#ifndef _WIN32
++        if (rfd_ >= 0) ::close(rfd_);
++        if (wfd_ >= 0 && wfd_ != rfd_) ::close(wfd_);
++#endif
++    }
++
++private:
++    int rfd_;
++    int wfd_;
++    std::atomic<bool> closed_{false};
++};
++
++#ifdef _WIN32
++
++// Windows 命名管道 \\.\pipe\<name>。server=true 表示由本进程创建并等待连接，
++// false 表示作为客户端连入宿主（Electron 的 NativeService）创建的管道。
++class WinPipeStream : public ipc::ByteStream {
++public:
++    explicit WinPipeStream(HANDLE h, bool server = true) : h_(h), server_(server) {}
++
++    int read(uint8_t * buf, int max) override {
++        DWORD n = 0;
++        if (!ReadFile(h_, buf, static_cast<DWORD>(max), &n, nullptr)) {
++            // 对端关闭或管道断开一律按 EOF 处理，交给 MessageStream 报 ECLOSED
++            return 0;
++        }
++        return static_cast<int>(n);
++    }
++
++    bool write(const uint8_t * data, size_t len) override {
++        size_t off = 0;
++        while (off < len) {
++            DWORD n = 0;
++            if (!WriteFile(h_, data + off, static_cast<DWORD>(len - off), &n, nullptr)) return false;
++            if (n == 0) return false;
++            off += n;
++        }
++        return true;
++    }
++
++    void close() override {
++        if (closed_.exchange(true)) return;
++        if (h_ != INVALID_HANDLE_VALUE) {
++            if (server_) {
++                FlushFileBuffers(h_);
++                DisconnectNamedPipe(h_);
++            }
++            CloseHandle(h_);
++            h_ = INVALID_HANDLE_VALUE;
++        }
++    }
++
++private:
++    HANDLE h_;
++    bool   server_;
++    std::atomic<bool> closed_{false};
++};
++
++static HANDLE create_named_pipe(const std::string & name) {
++    std::wstring wname;
++    if (name.compare(0, 9, "\\\\.\\pipe\\") == 0) wname.assign(name.begin(), name.end());
++    else {
++        std::wstring p = L"\\\\.\\pipe\\";
++        p.append(name.begin(), name.end());
++        wname = p;
++    }
++    HANDLE h = CreateNamedPipeW(
++        wname.c_str(),
++        PIPE_ACCESS_DUPLEX,
++        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
++        1, 1 << 16, 1 << 16, 0, nullptr);
++    if (h == INVALID_HANDLE_VALUE) return h;
++    if (!ConnectNamedPipe(h, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
++        CloseHandle(h);
++        return INVALID_HANDLE_VALUE;
++    }
++    return h;
++}
++
++// 作为客户端连入宿主创建的命名管道（NativeService 的 PIPE_NAME 已是完整名）。
++static HANDLE connect_named_pipe(const std::string & name) {
++    std::wstring wname;
++    if (name.compare(0, 9, "\\\\.\\pipe\\") == 0) wname.assign(name.begin(), name.end());
++    else {
++        std::wstring p = L"\\\\.\\pipe\\";
++        p.append(name.begin(), name.end());
++        wname = p;
++    }
++    for (int attempt = 0; attempt < 30; attempt++) {
++        HANDLE h = CreateFileW(wname.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
++                               OPEN_EXISTING, 0, nullptr);
++        if (h != INVALID_HANDLE_VALUE) return h;
++        if (GetLastError() == ERROR_PIPE_BUSY) {
++            WaitNamedPipeW(wname.c_str(), 1000);
++            continue;
++        }
++        Sleep(200); // 宿主可能还没走到 ConnectNamedPipe
++    }
++    return INVALID_HANDLE_VALUE;
++}
++
++#else
++
++// Unix domain socket（Linux/macOS 无端口方案）
++class UnixStream : public ipc::ByteStream {
++public:
++    explicit UnixStream(int fd) : fd_(fd) {}
++
++    int read(uint8_t * buf, int max) override {
++        for (;;) {
++            const ssize_t n = ::read(fd_, buf, static_cast<size_t>(max));
++            if (n < 0) {
++                if (errno == EINTR) continue;
++                return -1;
++            }
++            return static_cast<int>(n);
++        }
++    }
++
++    bool write(const uint8_t * data, size_t len) override {
++        size_t off = 0;
++        while (off < len) {
++            const ssize_t n = ::write(fd_, data + off, len - off);
++            if (n < 0) {
++                if (errno == EINTR) continue;
++                return false;
++            }
++            if (n == 0) return false;
++            off += static_cast<size_t>(n);
++        }
++        return true;
++    }
++
++    void close() override {
++        if (closed_.exchange(true)) return;
++        if (fd_ >= 0) {
++            ::shutdown(fd_, SHUT_RDWR);
++            ::close(fd_);
++            fd_ = -1;
++        }
++    }
++
++private:
++    int fd_;
++    std::atomic<bool> closed_{false};
++};
++
++static int listen_unix(const std::string & path) {
++    ::unlink(path.c_str());
++    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0) return -1;
++    sockaddr_un addr{};
++    addr.sun_family = AF_UNIX;
++    if (path.size() >= sizeof(addr.sun_path)) {
++        ::close(fd);
++        return -1;
++    }
++    std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
++    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
++        ::close(fd);
++        return -1;
++    }
++    if (::listen(fd, 1) < 0) {
++        ::close(fd);
++        return -1;
++    }
++    return fd;
++}
++
++// 作为客户端连入宿主创建的 Unix socket（NativeService 的 PIPE_NAME 即完整路径）。
++static int connect_unix(const std::string & path) {
++    for (int attempt = 0; attempt < 30; attempt++) {
++        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
++        if (fd < 0) return -1;
++        sockaddr_un addr{};
++        addr.sun_family = AF_UNIX;
++        if (path.size() < sizeof(addr.sun_path)) {
++            std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
++            if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) return fd;
++        }
++        ::close(fd);
++        std::this_thread::sleep_for(std::chrono::milliseconds(200));
++    }
++    return -1;
++}
++
++#endif
++
++// -----------------------------------------------------------------------------
++// 引擎：模型 / 上下文 / 单 slot 生成
++// -----------------------------------------------------------------------------
++
++struct EngineConfig {
++    std::string model_path;
++    int32_t n_ctx     = 4096;
++    int32_t n_ngl     = 0;     // CPU 默认 0，有 GPU 可调大
++    int32_t n_threads = 0;     // 0 = 自动
++    bool    use_mmap  = true;
++};
++
++struct GenOptions {
++    int32_t     max_tokens     = 512;
++    float       temp           = 0.7f;
++    float       top_p          = 0.90f;
++    float       min_p          = 0.05f;
++    float       repeat_penalty = 1.10f;
++    int32_t     top_k          = 40;
++    uint32_t    seed           = LLAMA_DEFAULT_SEED;
++    std::string stream_id;                 // 客户端自定，事件回显用
++    bool        emit_events    = true;
++    bool        enable_thinking = false;   // Qwen3.x 等模型的 thinking 开关
++    std::map<std::string, std::string> template_kwargs; // 透传给 Jinja 模板
++};
++
++struct GenResult {
++    std::string text;
++    std::string stop_reason; // "eog" | "limit" | "cancel" | "error"
++    int32_t     n_prompt = 0;
++    int32_t     n_gen    = 0;
++};
++
++class Engine {
++public:
++    ~Engine() {
++        if (batch_) llama_batch_ext_free(batch_);
++        if (ctx_)   llama_free(ctx_);
++        if (model_) llama_model_free(model_);
++    }
++
++    bool load(const EngineConfig & cfg) {
++        llama_model_params mp = llama_model_default_params();
++        mp.n_gpu_layers = cfg.n_ngl;
++        // 新版 llama.cpp 用 llama_load_mode 取代了旧的 use_mmap 布尔开关，默认即 mmap 加载。
++
++        model_ = llama_model_load_from_file(cfg.model_path.c_str(), mp);
++        if (!model_) {
++            std::fprintf(stderr, "[llama-ipc] failed to load model: %s\n", cfg.model_path.c_str());
++            return false;
++        }
++        vocab_ = llama_model_get_vocab(model_);
++
++        llama_context_params cp = llama_context_default_params();
++        cp.n_ctx     = cfg.n_ctx;
++        cp.n_batch   = cfg.n_ctx;
++        cp.n_ubatch  = 512;
++        cp.no_perf   = true;
++        cp.abort_callback      = &Engine::abort_cb;
++        cp.abort_callback_data = this;
++
++        ctx_ = llama_init_from_model(model_, cp);
++        if (!ctx_) {
++            std::fprintf(stderr, "[llama-ipc] failed to create context\n");
++            return false;
++        }
++
++        n_ctx_ = llama_n_ctx(ctx_);
++
++        const int32_t hw = static_cast<int32_t>(std::thread::hardware_concurrency());
++        int32_t nt = cfg.n_threads > 0 ? cfg.n_threads : std::max(1, std::min(8, hw));
++        llama_set_n_threads(ctx_, nt, nt);
++
++        batch_ = llama_batch_ext_init(ctx_);
++        if (!batch_) {
++            std::fprintf(stderr, "[llama-ipc] failed to create batch\n");
++            return false;
++        }
++
++        // 完整 Jinja 模板（与 llama-server 同一套实现），失败时降级到 ChatML 兜底
++        try {
++            tmpls_ = common_chat_templates_init(model_, "");
++        } catch (const std::exception & e) {
++            std::fprintf(stderr, "[llama-ipc] chat template init failed: %s\n", e.what());
++            tmpls_.reset();
++        }
++        return true;
++    }
++
++    int32_t n_ctx() const { return n_ctx_; }
++
++    std::string describe() const {
++        char buf[512];
++        std::snprintf(buf, sizeof(buf),
++                      "{\"n_ctx\":%d,\"n_threads\":%d,\"params\":%lld}",
++                      n_ctx_, llama_n_threads(ctx_),
++                      static_cast<long long>(llama_model_n_params(model_)));
++        return std::string(buf);
++    }
++
++    void cancel() { cancel_.store(true); }
++
++    // 子进程模式下宿主在 socket 连上后立刻可能发请求，模型是随后才加载完的：
++    // 所有业务 handler 先等这个就绪信号，避免返回空结果。
++    void mark_ready() {
++        {
++            std::lock_guard<std::mutex> lock(ready_mu_);
++            ready_ = true;
++        }
++        ready_cv_.notify_all();
++    }
++
++    void wait_ready() {
++        std::unique_lock<std::mutex> lock(ready_mu_);
++        ready_cv_.wait(lock, [this] { return ready_; });
++    }
++
++    // 单 slot：生成期间串行化。
++    GenResult generate(const std::string & prompt, const GenOptions & o, ipc::RpcProtocol * rpc,
++                       bool add_special) {
++        std::lock_guard<std::mutex> lock(gen_mu_);
++        cancel_.store(false);
++
++        GenResult r;
++        // 无状态：每次请求清空 KV，避免不同会话互相污染
++        llama_memory_clear(llama_get_memory(ctx_), true);
++
++        std::vector<llama_token> tokens;
++        {
++            const int32_t need = -llama_tokenize(vocab_, prompt.c_str(),
++                                                 static_cast<int32_t>(prompt.size()),
++                                                 nullptr, 0, add_special, true);
++            if (need <= 0) {
++                r.stop_reason = "error";
++                throw std::runtime_error("failed to tokenize prompt");
++            }
++            if (need >= n_ctx_ - 8) {
++                r.stop_reason = "error";
++                throw std::runtime_error("prompt too long for context: " + std::to_string(need));
++            }
++            tokens.resize(static_cast<size_t>(need));
++            if (llama_tokenize(vocab_, prompt.c_str(), static_cast<int32_t>(prompt.size()),
++                               tokens.data(), need, add_special, true) < 0) {
++                r.stop_reason = "error";
++                throw std::runtime_error("failed to tokenize prompt");
++            }
++        }
++        r.n_prompt = static_cast<int32_t>(tokens.size());
++
++        llama_sampler * smpl = build_sampler(o);
++
++        // 1) prefill
++        set_tokens(tokens.data(), static_cast<int32_t>(tokens.size()), 0);
++        if (llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) != 0) {
++            llama_sampler_free(smpl);
++            r.stop_reason = "error";
++            throw std::runtime_error("decode failed (prefill)");
++        }
++
++        // 2) 逐 token 解码
++        int32_t n_pos = static_cast<int32_t>(tokens.size());
++        bool error_out = false;
++        while (r.n_gen < o.max_tokens) {
++            if (cancel_.load()) {
++                r.stop_reason = "cancel";
++                break;
++            }
++            const llama_token id = llama_sampler_sample(smpl, ctx_, -1);
++            if (llama_vocab_is_eog(vocab_, id)) {
++                r.stop_reason = "eog";
++                break;
++            }
++            const std::string piece = token_to_piece(id);
++            if (!piece.empty()) {
++                r.text += piece;
++                if (o.emit_events && rpc) {
++                    ipc::Json ev = ipc::Json::object();
++                    ev.set("event", ipc::Json::ofStr("delta"));
++                    ev.set("streamId", ipc::Json::ofStr(o.stream_id));
++                    ev.set("text", ipc::Json::ofStr(piece));
++                    ev.set("index", ipc::Json::ofNum(static_cast<double>(r.n_gen)));
++                    rpc->sendJson(ev);
++                }
++            }
++            r.n_gen++;
++
++            if (r.n_gen >= o.max_tokens) {
++                r.stop_reason = "limit";
++                break;
++            }
++            if (n_pos >= n_ctx_ - 1) {
++                r.stop_reason = "limit";
++                break;
++            }
++            if (cancel_.load()) {
++                r.stop_reason = "cancel";
++                break;
++            }
++
++            set_tokens(&id, 1, n_pos);
++            if (llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_) != 0) {
++                if (cancel_.load()) {
++                    r.stop_reason = "cancel";
++                } else {
++                    r.stop_reason = "error";
++                    error_out = true;
++                }
++                break;
++            }
++            n_pos++;
++        }
++
++        llama_sampler_free(smpl);
++        if (error_out) throw std::runtime_error("decode failed");
++        if (r.stop_reason.empty()) r.stop_reason = "limit";
++        return r;
++    }
++
++    std::string apply_chat_template(const std::vector<std::pair<std::string, std::string>> & msgs,
++                                    bool add_ass, bool enable_thinking,
++                                    const std::map<std::string, std::string> & kwargs);
++
++private:
++    static bool abort_cb(void * data) {
++        return static_cast<Engine *>(data)->cancel_.load();
++    }
++
++    llama_sampler * build_sampler(const GenOptions & o) {
++        llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
++        if (o.repeat_penalty > 0.0f && o.repeat_penalty != 1.0f) {
++            llama_sampler_chain_add(chain, llama_sampler_init_penalties(
++                                               llama_vocab_n_tokens(vocab_), 64,
++                                               o.repeat_penalty, 0.0f, 0.0f));
++        }
++        if (o.top_k > 0) llama_sampler_chain_add(chain, llama_sampler_init_top_k(o.top_k));
++        llama_sampler_chain_add(chain, llama_sampler_init_top_p(o.top_p, 1));
++        llama_sampler_chain_add(chain, llama_sampler_init_min_p(o.min_p, 1));
++        llama_sampler_chain_add(chain, llama_sampler_init_temp(std::max(0.01f, o.temp)));
++        llama_sampler_chain_add(chain, llama_sampler_init_dist(o.seed));
++        return chain;
++    }
++
++    void set_tokens(const llama_token * toks, int32_t n, llama_pos pos0) {
++        llama_batch_ext_clear(batch_);
++        for (int32_t i = 0; i < n; i++) {
++            const int32_t idx = llama_batch_ext_add_token(batch_, 0, toks[i]);
++            llama_pos pos = pos0 + i;
++            llama_batch_ext_set_pos(batch_, idx, &pos);
++        }
++        llama_batch_ext_set_output_logits(batch_, n - 1, true);
++    }
++
++    std::string token_to_piece(llama_token id) const {
++        char buf[512];
++        const int n = llama_token_to_piece(vocab_, id, buf, sizeof(buf), 0, true);
++        if (n < 0) {
++            std::vector<char> big(static_cast<size_t>(-n) + 1);
++            const int m = llama_token_to_piece(vocab_, id, big.data(),
++                                              static_cast<int32_t>(big.size()), 0, true);
++            if (m <= 0) return std::string();
++            return std::string(big.data(), static_cast<size_t>(m));
++        }
++        return std::string(buf, static_cast<size_t>(n));
++    }
++
++    llama_model *        model_ = nullptr;
++    llama_context *      ctx_   = nullptr;
++    const llama_vocab *  vocab_ = nullptr;
++    llama_batch_ext *    batch_ = nullptr;
++    common_chat_templates_ptr tmpls_;
++    int32_t              n_ctx_ = 0;
++    std::mutex           gen_mu_;
++    std::mutex           ready_mu_;
++    std::condition_variable ready_cv_;
++    bool                 ready_ = false;
++    std::atomic<bool>    cancel_{false};
++};
++
++std::string Engine::apply_chat_template(const std::vector<std::pair<std::string, std::string>> & msgs,
++                                        bool add_ass, bool enable_thinking,
++                                        const std::map<std::string, std::string> & kwargs) {
++    if (tmpls_) {
++        try {
++            common_chat_templates_inputs in;
++            for (const auto & m : msgs) {
++                common_chat_msg msg;
++                msg.role    = m.first;
++                msg.content = m.second;
++                in.messages.push_back(std::move(msg));
++            }
++            in.add_generation_prompt = add_ass;
++            in.use_jinja             = true;
++            in.enable_thinking       = enable_thinking;
++            in.chat_template_kwargs  = kwargs;
++            const common_chat_params params = common_chat_templates_apply(tmpls_.get(), in);
++            const std::string prompt = params.prompt.str();
++            if (!prompt.empty()) return prompt;
++        } catch (const std::exception & e) {
++            std::fprintf(stderr, "[llama-ipc] jinja template failed: %s\n", e.what());
++        }
++    }
++
++    // 兜底：模板不可用时用通用 ChatML 渲染（不保证与官方模板逐字节一致）
++    std::string out;
++    for (const auto & m : msgs) {
++        out += "<|im_start|>" + m.first + "\n" + m.second + "<|im_end|>\n";
++    }
++    if (add_ass) out += "<|im_start|>assistant\n";
++    return out;
++}
++
++// -----------------------------------------------------------------------------
++// JSON 小工具
++// -----------------------------------------------------------------------------
++
++static const ipc::Json * field(const ipc::Json & o, const char * k) {
++    return o.type == ipc::Json::Type::Obj ? o.find(k) : nullptr;
++}
++
++static std::string str_or(const ipc::Json & o, const char * k, const std::string & d) {
++    const ipc::Json * v = field(o, k);
++    return (v && v->type == ipc::Json::Type::Str) ? v->str : d;
++}
++
++static double num_or(const ipc::Json & o, const char * k, double d) {
++    const ipc::Json * v = field(o, k);
++    return (v && v->type == ipc::Json::Type::Num) ? v->number : d;
++}
++
++static bool bool_or(const ipc::Json & o, const char * k, bool d) {
++    const ipc::Json * v = field(o, k);
++    return (v && v->type == ipc::Json::Type::Bool) ? v->boolean : d;
++}
++
++static GenOptions gen_opts_from(const ipc::Json & p) {
++    GenOptions o;
++    o.max_tokens     = static_cast<int32_t>(num_or(p, "max_tokens", num_or(p, "maxTokens", 512)));
++    o.temp           = static_cast<float>(num_or(p, "temperature", 0.7));
++    o.top_p          = static_cast<float>(num_or(p, "top_p", 0.9));
++    o.min_p          = static_cast<float>(num_or(p, "min_p", 0.05));
++    o.top_k          = static_cast<int32_t>(num_or(p, "top_k", 40));
++    o.repeat_penalty = static_cast<float>(num_or(p, "repeat_penalty", 1.1));
++    o.seed           = static_cast<uint32_t>(num_or(p, "seed", LLAMA_DEFAULT_SEED));
++    o.stream_id      = str_or(p, "streamId", str_or(p, "stream_id", ""));
++    o.emit_events    = bool_or(p, "stream", true);
++    o.enable_thinking = bool_or(p, "enable_thinking", false);
++    if (const ipc::Json * kw = field(p, "chat_template_kwargs")) {
++        if (kw->type == ipc::Json::Type::Obj) {
++            for (const auto & kv : kw->obj) {
++                o.template_kwargs[kv.first] =
++                    kv.second.type == ipc::Json::Type::Str ? kv.second.str : kv.second.dump();
++            }
++        }
++    }
++    if (o.max_tokens < 1) o.max_tokens = 1;
++    return o;
++}
++
++// -----------------------------------------------------------------------------
++// 服务端装配
++// -----------------------------------------------------------------------------
++
++struct Args {
++    EngineConfig cfg;
++    std::string  transport = "stdio"; // stdio | unix | pipe
++    std::string  path;                // unix socket 路径或管道名
++    std::string  required_token;
++    bool         crc = true;
++    bool         connect = false;     // 子进程模式：连回宿主(NativeService)而不是自己监听
++};
++
++static void usage(const char * argv0) {
++    std::fprintf(stderr,
++                 "usage: %s -m model.gguf [options]\n"
++                 "  -m, --model <path>       GGUF 模型路径（必填）\n"
++                 "  -c, --ctx <n>            上下文长度，默认 4096\n"
++                 "  -ngl <n>                 卸载到 GPU 的层数，默认 0\n"
++                 "  -t, --threads <n>        线程数，默认自动\n"
++                 "  --transport <mode>       stdio(默认) | unix | pipe\n"
++                 "  --path <p>               unix socket 路径，或 Windows 管道名(不含 \\\\.\\pipe\\)\n"
++                 "  --token <s>              PSK，启用 HELLO 鉴权\n"
++                 "  --connect                子进程模式：读 PIPE_NAME/IPC_TOKEN 连回宿主（Electron NativeService）\n"
++                 "  --no-crc                 关闭 CRC32（两端必须一致）\n",
++                 argv0);
++}
++
++static bool parse_args(int argc, char ** argv, Args & a) {
++    for (int i = 1; i < argc; i++) {
++        const std::string k = argv[i];
++        auto next = [&](std::string & dst) {
++            if (i + 1 >= argc) return false;
++            dst = argv[++i];
++            return true;
++        };
++        if (k == "-m" || k == "--model") {
++            if (!next(a.cfg.model_path)) return false;
++        } else if (k == "-c" || k == "--ctx") {
++            std::string v;
++            if (!next(v)) return false;
++            a.cfg.n_ctx = std::atoi(v.c_str());
++        } else if (k == "-ngl") {
++            std::string v;
++            if (!next(v)) return false;
++            a.cfg.n_ngl = std::atoi(v.c_str());
++        } else if (k == "-t" || k == "--threads") {
++            std::string v;
++            if (!next(v)) return false;
++            a.cfg.n_threads = std::atoi(v.c_str());
++        } else if (k == "--transport") {
++            if (!next(a.transport)) return false;
++        } else if (k == "--path") {
++            if (!next(a.path)) return false;
++        } else if (k == "--token") {
++            if (!next(a.required_token)) return false;
++        } else if (k == "--no-crc") {
++            a.crc = false;
++        } else if (k == "--connect") {
++            a.connect = true;
++        } else if (k == "-h" || k == "--help") {
++            return false;
++        } else {
++            std::fprintf(stderr, "[llama-ipc] unknown argument: %s\n", k.c_str());
++            return false;
++        }
++    }
++    return !a.cfg.model_path.empty();
++}
++
++int main(int argc, char ** argv) {
++    Args args;
++    if (!parse_args(argc, argv, args)) {
++        usage(argv[0]);
++        return 1;
++    }
++
++    // stdout 是协议通道：一律二进制、不做行缓冲；llama 日志全部走 stderr。
++#ifdef _WIN32
++    _setmode(_fileno(stdin),  _O_BINARY);
++    _setmode(_fileno(stdout), _O_BINARY);
++#else
++    signal(SIGPIPE, SIG_IGN);
++#endif
++
++    llama_log_set([](ggml_log_level level, const char * text, void *) {
++        if (level >= GGML_LOG_LEVEL_ERROR) std::fputs(text, stderr);
++        else if (level >= GGML_LOG_LEVEL_WARN) std::fputs(text, stderr);
++    }, nullptr);
++
++    llama_backend_init();
++
++    Engine engine;
++
++    std::shared_ptr<ipc::ByteStream> io;
++    const bool client_mode = args.connect;
++    if (client_mode) {
++        // 子进程模式：宿主（Electron NativeService）负责监听并注入环境变量
++        if (args.path.empty()) {
++            if (const char * env = std::getenv("PIPE_NAME")) args.path = env;
++        }
++        if (args.required_token.empty()) {
++            if (const char * env = std::getenv("IPC_TOKEN")) args.required_token = env;
++        }
++        if (args.path.empty()) {
++            std::fprintf(stderr, "[llama-ipc] --connect needs --path or PIPE_NAME env\n");
++            return 1;
++        }
++        std::fprintf(stderr, "[llama-ipc] connecting to host endpoint: %s\n", args.path.c_str());
++#ifdef _WIN32
++        const HANDLE h = connect_named_pipe(args.path);
++        if (h == INVALID_HANDLE_VALUE) {
++            std::fprintf(stderr, "[llama-ipc] failed to connect pipe %s\n", args.path.c_str());
++            return 1;
++        }
++        io = std::make_shared<WinPipeStream>(h, /*server=*/false);
++#else
++        const int fd = connect_unix(args.path);
++        if (fd < 0) {
++            std::fprintf(stderr, "[llama-ipc] failed to connect %s\n", args.path.c_str());
++            return 1;
++        }
++        io = std::make_shared<UnixStream>(fd);
++#endif
++    } else if (args.transport == "stdio") {
++        io = std::make_shared<RawByteStream>(0, 1);
++    } else if (args.transport == "unix") {
++#ifdef _WIN32
++        std::fprintf(stderr, "[llama-ipc] unix transport requires POSIX; use --transport pipe on Windows\n");
++        return 1;
++#else
++        if (args.path.empty()) {
++            std::fprintf(stderr, "[llama-ipc] --path required for unix transport\n");
++            return 1;
++        }
++        const int lfd = listen_unix(args.path);
++        if (lfd < 0) {
++            std::fprintf(stderr, "[llama-ipc] failed to listen on %s\n", args.path.c_str());
++            return 1;
++        }
++        std::fprintf(stderr, "[llama-ipc] waiting for client on %s\n", args.path.c_str());
++        const int cfd = ::accept(lfd, nullptr, nullptr);
++        ::close(lfd);
++        if (cfd < 0) {
++            std::fprintf(stderr, "[llama-ipc] accept failed\n");
++            return 1;
++        }
++        io = std::make_shared<UnixStream>(cfd);
++#endif
++    } else if (args.transport == "pipe") {
++#ifdef _WIN32
++        if (args.path.empty()) {
++            std::fprintf(stderr, "[llama-ipc] --path required for pipe transport\n");
++            return 1;
++        }
++        const HANDLE h = create_named_pipe("\\\\.\\pipe\\" + args.path);
++        if (h == INVALID_HANDLE_VALUE) {
++            std::fprintf(stderr, "[llama-ipc] failed to create pipe %s\n", args.path.c_str());
++            return 1;
++        }
++        io = std::make_shared<WinPipeStream>(h);
++#else
++        std::fprintf(stderr, "[llama-ipc] pipe transport is Windows-only; use --transport unix on POSIX\n");
++        return 1;
++#endif
++    } else {
++        std::fprintf(stderr, "[llama-ipc] unknown transport: %s\n", args.transport.c_str());
++        return 1;
++    }
++
++    auto ms  = std::make_shared<ipc::MessageStream>(io, args.crc);
++    // 心跳默认 5s/15s。服务端用 requiredToken 做门禁；子进程模式用 authToken 主动握手。
++    auto rpc = client_mode
++        ? std::make_shared<ipc::RpcProtocol>(ms, 5000, 15000, args.required_token, std::string())
++        : std::make_shared<ipc::RpcProtocol>(ms, 5000, 15000, std::string(), args.required_token);
++
++    rpc->onError([](const ipc::StreamError & e) {
++        std::fprintf(stderr, "[llama-ipc] stream error: %s (%s)\n", e.message.c_str(), e.code.c_str());
++    });
++
++    int64_t requests = 0;
++
++    rpc->registerMethod("health", [&](const std::vector<ipc::Json> &) {
++        engine.wait_ready();
++        ipc::Json r = ipc::Json::object();
++        r.set("status", ipc::Json::ofStr("ok"));
++        r.set("model",  ipc::Json::ofStr(args.cfg.model_path));
++        r.set("n_ctx",  ipc::Json::ofNum(engine.n_ctx()));
++        return r;
++    });
++
++    rpc->registerMethod("model.info", [&](const std::vector<ipc::Json> &) {
++        engine.wait_ready();
++        return ipc::Json::parse(engine.describe());
++    });
++
++    rpc->registerMethod("cancel", [&](const std::vector<ipc::Json> &) {
++        engine.cancel();
++        ipc::Json r = ipc::Json::object();
++        r.set("ok", ipc::Json::ofBool(true));
++        return r;
++    });
++
++    // params[0] = { prompt, max_tokens, temperature, ... }
++    rpc->registerMethod("completion", [&](const std::vector<ipc::Json> & args_list) {
++        engine.wait_ready();
++        const ipc::Json p = args_list.empty() ? ipc::Json::object() : args_list[0];
++        const std::string prompt = str_or(p, "prompt", "");
++        if (prompt.empty()) throw std::runtime_error("missing prompt");
++        const GenOptions o = gen_opts_from(p);
++        requests++;
++        const GenResult g = engine.generate(prompt, o, rpc.get(), /*add_special=*/true);
++        ipc::Json r = ipc::Json::object();
++        r.set("text",           ipc::Json::ofStr(g.text));
++        r.set("stop_reason",    ipc::Json::ofStr(g.stop_reason));
++        r.set("prompt_tokens",  ipc::Json::ofNum(g.n_prompt));
++        r.set("completion_tokens", ipc::Json::ofNum(g.n_gen));
++        return r;
++    });
++
++    // params[0] = { messages: [{role, content}], max_tokens, ... }
++    rpc->registerMethod("chat", [&](const std::vector<ipc::Json> & args_list) {
++        engine.wait_ready();
++        const ipc::Json p = args_list.empty() ? ipc::Json::object() : args_list[0];
++        const GenOptions o = gen_opts_from(p);
++
++        std::vector<std::pair<std::string, std::string>> msgs;
++        if (const ipc::Json * m = field(p, "messages")) {
++            if (m->type != ipc::Json::Type::Arr) throw std::runtime_error("messages must be an array");
++            for (const ipc::Json & it : m->arr) {
++                msgs.emplace_back(str_or(it, "role", "user"), str_or(it, "content", ""));
++            }
++        }
++        if (msgs.empty()) throw std::runtime_error("messages is empty");
++
++        const std::string prompt = engine.apply_chat_template(msgs, true, o.enable_thinking, o.template_kwargs);
++        requests++;
++
++        const GenResult g = engine.generate(prompt, o, rpc.get(), /*add_special=*/false);
++
++        ipc::Json r = ipc::Json::object();
++        r.set("text",              ipc::Json::ofStr(g.text));
++        r.set("stop_reason",       ipc::Json::ofStr(g.stop_reason));
++        r.set("prompt_tokens",     ipc::Json::ofNum(g.n_prompt));
++        r.set("completion_tokens", ipc::Json::ofNum(g.n_gen));
++        return r;
++    });
++
++    rpc->registerMethod("shutdown", [&](const std::vector<ipc::Json> &) {
++        ipc::Json r = ipc::Json::object();
++        r.set("ok", ipc::Json::ofBool(true));
++        // 异步关闭，先让响应发出去
++        std::thread([] {
++            std::this_thread::sleep_for(std::chrono::milliseconds(200));
++            std::exit(0);
++        }).detach();
++        return r;
++    });
++
++    // 先握手再加载：宿主 waitForReady() 只在 socket 连上时返回，
++    // 越早完成 HELLO 越不容易被它的首个请求撞上 Unauthorized。
++    if (client_mode && !args.required_token.empty()) {
++        try {
++            const ipc::Json ack = rpc->hello(15000);
++            std::fprintf(stderr, "[llama-ipc] hello ok: %s\n", ack.dump().c_str());
++        } catch (const std::exception & e) {
++            std::fprintf(stderr, "[llama-ipc] hello failed: %s\n", e.what());
++            rpc->close();
++            return 1;
++        }
++    }
++
++    // 模型加载期间到达的请求会阻塞在 wait_ready()，而不是拿到空结果
++    if (!engine.load(args.cfg)) {
++        rpc->close();
++        llama_backend_free();
++        return 1;
++    }
++    engine.mark_ready();
++
++    std::fprintf(stderr, "[llama-ipc] ready (transport=%s, n_ctx=%d)\n",
++                 client_mode ? "connect" : args.transport.c_str(), engine.n_ctx());
++
++    // 主线程仅维持生命周期：流关闭即退出。
++    while (!ms->isClosed()) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    }
++
++    std::fprintf(stderr, "[llama-ipc] stream closed, exiting\n");
++    rpc->close();
++    llama_backend_free();
++    return 0;
++}

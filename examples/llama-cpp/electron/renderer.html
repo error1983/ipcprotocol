@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>llama-ipc × NativeService</title>
+    <style>
+        body { font: 14px/1.6 system-ui, sans-serif; margin: 0; padding: 24px; background: #0f1115; color: #e6e6e6; }
+        h1 { font-size: 18px; margin: 0 0 4px; }
+        .sub { color: #8b93a7; margin-bottom: 16px; }
+        textarea, #out { width: 100%; box-sizing: border-box; background: #171a21; color: #e6e6e6;
+                         border: 1px solid #2a2f3a; border-radius: 8px; padding: 12px; font: inherit; }
+        textarea { height: 72px; resize: vertical; }
+        #out { height: 300px; overflow: auto; white-space: pre-wrap; margin-top: 12px; }
+        .row { display: flex; gap: 8px; margin-top: 12px; }
+        button { background: #2b6cf6; color: #fff; border: 0; border-radius: 8px; padding: 9px 16px; cursor: pointer; font: inherit; }
+        button.ghost { background: #222735; }
+        .status { margin-top: 10px; color: #8b93a7; font-size: 12px; }
+    </style>
+</head>
+<body>
+    <h1>llama-ipc × NativeService</h1>
+    <div class="sub">推理跑在子进程里，主进程与渲染进程之间没有端口、没有 HTTP。</div>
+
+    <textarea id="input">用一句话解释什么是命名管道。</textarea>
+    <div class="row">
+        <button id="send">发送</button>
+        <button id="stop" class="ghost">中止</button>
+        <button id="health" class="ghost">health</button>
+    </div>
+    <div class="status" id="status">初始化中…</div>
+    <div id="out"></div>
+
+    <script>
+        const out = document.getElementById('out');
+        const status = document.getElementById('status');
+
+        window.llm.onDelta((t) => { out.textContent += t; out.scrollTop = out.scrollHeight; });
+        window.llm.onStatus((t) => { status.textContent = t; });
+
+        window.llm.ready().then(h => {
+            status.textContent = `就绪 · ctx=${h.n_ctx}`;
+        }).catch(e => { status.textContent = '就绪失败: ' + e.message; });
+
+        document.getElementById('send').onclick = async () => {
+            out.textContent = '';
+            status.textContent = '生成中…';
+            try {
+                const r = await window.llm.chat([{ role: 'user', content: document.getElementById('input').value }], 256);
+                status.textContent = `完成 · ${r.completion_tokens} tokens · ${r.stop_reason}`;
+            } catch (e) {
+                status.textContent = '失败: ' + e.message;
+            }
+        };
+        document.getElementById('stop').onclick = () => window.llm.cancel();
+        document.getElementById('health').onclick = async () => {
+            status.textContent = JSON.stringify(await window.llm.ready());
+        };
+    </script>
+</body>
+</html>
