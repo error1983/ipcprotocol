@@ -120,18 +120,52 @@ svc.on('event', (m) => { if (m.content?.event === 'delta') win.webContents.send(
 | 长度 CRC 损坏 → 错误包 → `RESET_CONFIRM` | 通过，重同步后继续服务 |
 | 错误 token 握手 | 通过，`EAUTH Unauthorized` |
 
-## Windows 打包（单文件取向）
+## Windows 构建（实测）
 
-```bat
-cmake -B build -G "Visual Studio 17 2022" -A x64 ^
-  -DBUILD_SHARED_LIBS=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF ^
-  -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF ^
-  -DLLAMA_CURL=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
-cmake --build build --config Release --target llama-ipc
-dumpbin /dependents build\bin\llama-ipc.exe
+本机环境：VS2025（18.x）+ 自带 cmake 4.3 / ninja，纯 CPU，无 GPU。
+
+```powershell
+.\scripts\build.ps1          # 自动定位 VS、vcvars64、cmake、ninja；产物 llama.cpp\build-cpu\bin\llama-ipc.exe
+node win-selftest.mjs stdio         # 或 pipe-server / pipe-connect
 ```
 
-`BUILD_SHARED_LIBS=OFF` 后不再依赖同目录 `ggml*.dll` / `llama.dll`，只剩系统 DLL。
+三个坑，都已在 `scripts/build.ps1` 里规避掉：
+
+1. **生成器**：脚本里的 `-G "Visual Studio 17 2022"` 在只装了 VS2025 的机器上直接失败（miniconda 的 cmake 列表也最高到 2022）。改用 `-G Ninja` + VS 自带 ninja，配置时用 `-S` / `-B` 显式给源目录和构建目录。
+2. **min/max 宏**：`main.cpp` 里 `std::min/std::max` 在 MSVC 下会被 `windows.h` 的宏打成 C2589，需要 `#define NOMINMAX`（Linux 不暴露这个问题）。已修。
+3. **OpenMP 运行库**：`GGML_OPENMP` 默认开，产出的 exe 会依赖 `VCOMP140.DLL`（要装 VC 运行库）。加 `-DGGML_OPENMP=OFF` 后只剩：
+
+```
+KERNEL32.dll
+ADVAPI32.dll
+```
+
+6.93 MB，真正单文件；性能差异在 0.8B 小模型上可忽略。
+
+### 命名管道必须用重叠 I/O（Windows 上真实踩到的 bug）
+
+首版用同步句柄（`PIPE_ACCESS_DUPLEX` + `ReadFile/WriteFile` 阻塞调用），表现是：**连接成功、请求也收到了，但响应永远发不出去**。
+原因是同步句柄上同一时刻只允许一个未完成的 I/O —— 读线程挂在 `ReadFile` 等下一帧，另一个线程的 `WriteFile` 就会被串行化卡死，形成自锁。
+修法是句柄加 `FILE_FLAG_OVERLAPPED`，每次读写带独立 `OVERLAPPED` + 事件：
+
+```cpp
+CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, ...);
+// 单次 I/O：提交 → ERROR_IO_PENDING 则等事件 → GetOverlappedResult 取结果
+// close 时先 CancelIoEx，再 DisconnectNamedPipe，否则会等对端读完
+```
+
+`--connect` 一侧的 `CreateFileW` 同样要带 `FILE_FLAG_OVERLAPPED`。
+
+### Windows 实测
+
+| 用例 | 结果 |
+|---|---|
+| `stdio`（spawn + 手工组帧） | 通过，health 517 ms |
+| `--transport pipe`（llama-ipc 当管道服务端） | 通过，health 519 ms |
+| `--connect`（连进宿主创建的管道，Node 当服务端） | 通过，health 323 ms |
+| chat 生成（Q4_0 / 4 线程 / n_ctx 2048） | 通过，41–55 tokens，`stop=eog` |
+
+`--connect` 这条就是 Electron `nativeService.js` 的形态：宿主监听 + 环境变量 `PIPE_NAME` 注入，代码零改动。
 
 ## 文件清单
 
@@ -154,5 +188,5 @@ examples/llama-cpp/
 ## 注意
 
 - 补丁基于 llama.cpp commit `4f4b5b2`（2026-12）。上游改动频繁，`scripts/build.sh` 会先切到该 commit 再打补丁。
-- `llama-ipc` 的 Windows 命名管道分支（监听与 `--connect` 打开管道）在 Linux 环境无法实测，代码已写好并含重试与 `_O_BINARY`，首次上 Windows 请跑 `case.mjs` 确认。
+- Windows 命名管道两条分支（`--transport pipe` 监听、`--connect` 连入宿主）已在 Windows 实测通过；同步句柄会死锁，必须保留 `FILE_FLAG_OVERLAPPED`，详见上节。
 - 单 slot：同一时刻跑一个生成，后续请求排队。0.8B 场景够用；要多路并发开多实例（`NativeService` 的 `maxClients` 管的是 IPC 客户端，不是推理并发）。
