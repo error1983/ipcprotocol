@@ -1,5 +1,5 @@
 diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
-index 57d53df..d4cd445 100644
+index 57d53df25..d4cd445f7 100644
 --- a/tools/CMakeLists.txt
 +++ b/tools/CMakeLists.txt
 @@ -28,6 +28,7 @@ else()
@@ -12,7 +12,7 @@ index 57d53df..d4cd445 100644
      if (GGML_RPC)
 diff --git a/tools/llama-ipc/CMakeLists.txt b/tools/llama-ipc/CMakeLists.txt
 new file mode 100644
-index 0000000..744d151
+index 000000000..744d1516c
 --- /dev/null
 +++ b/tools/llama-ipc/CMakeLists.txt
 @@ -0,0 +1,18 @@
@@ -36,7 +36,7 @@ index 0000000..744d151
 +endif()
 diff --git a/tools/llama-ipc/include/ipc/json.hpp b/tools/llama-ipc/include/ipc/json.hpp
 new file mode 100644
-index 0000000..2d148d9
+index 000000000..2d148d97b
 --- /dev/null
 +++ b/tools/llama-ipc/include/ipc/json.hpp
 @@ -0,0 +1,311 @@
@@ -354,10 +354,10 @@ index 0000000..2d148d9
 \ No newline at end of file
 diff --git a/tools/llama-ipc/include/ipc/message_stream.hpp b/tools/llama-ipc/include/ipc/message_stream.hpp
 new file mode 100644
-index 0000000..4dd9ba5
+index 000000000..2504d83ae
 --- /dev/null
 +++ b/tools/llama-ipc/include/ipc/message_stream.hpp
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,348 @@
 +// MessageStream 帧层：长度头分帧 + 可选 CRC32 + 错误包与重同步。
 +// 回调必须在 start() 之前设置；RpcProtocol 会自动处理。
 +#pragma once
@@ -366,6 +366,8 @@ index 0000000..4dd9ba5
 +#include <chrono>
 +#include <condition_variable>
 +#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
 +#include <cstring>
 +#include <functional>
 +#include <memory>
@@ -707,7 +709,7 @@ index 0000000..4dd9ba5
 \ No newline at end of file
 diff --git a/tools/llama-ipc/include/ipc/rpc_protocol.hpp b/tools/llama-ipc/include/ipc/rpc_protocol.hpp
 new file mode 100644
-index 0000000..0faea8a
+index 000000000..0faea8aa3
 --- /dev/null
 +++ b/tools/llama-ipc/include/ipc/rpc_protocol.hpp
 @@ -0,0 +1,728 @@
@@ -1442,10 +1444,10 @@ index 0000000..0faea8a
 \ No newline at end of file
 diff --git a/tools/llama-ipc/main.cpp b/tools/llama-ipc/main.cpp
 new file mode 100644
-index 0000000..7013211
+index 000000000..1d598bae2
 --- /dev/null
 +++ b/tools/llama-ipc/main.cpp
-@@ -0,0 +1,932 @@
+@@ -0,0 +1,996 @@
 +// llama-ipc: 无端口 LLM 服务端。
 +//
 +// 传输层可为 stdin/stdout（默认）、Unix domain socket、Windows 命名管道。
@@ -1479,6 +1481,7 @@ index 0000000..7013211
 +
 +#ifdef _WIN32
 +#define WIN32_LEAN_AND_MEAN
++#define NOMINMAX
 +#include <windows.h>
 +#include <fcntl.h>
 +#include <io.h>
@@ -1555,13 +1558,20 @@ index 0000000..7013211
 +
 +// Windows 命名管道 \\.\pipe\<name>。server=true 表示由本进程创建并等待连接，
 +// false 表示作为客户端连入宿主（Electron 的 NativeService）创建的管道。
++//
++// 关键：句柄必须以 FILE_FLAG_OVERLAPPED 打开。同步句柄上同一时刻只允许一个未完成
++// 的 I/O，读线程阻塞在 ReadFile 时另一个线程的 WriteFile 会被一直挂住（写完就死锁）。
++// 因此每次读写都带独立 OVERLAPPED + 事件，读线程阻塞时写线程仍可立即完成。
 +class WinPipeStream : public ipc::ByteStream {
 +public:
-+    explicit WinPipeStream(HANDLE h, bool server = true) : h_(h), server_(server) {}
++    explicit WinPipeStream(HANDLE h, bool server = true) : h_(h), server_(server) {
++        read_ov_.hEvent  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        write_ov_.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++    }
 +
 +    int read(uint8_t * buf, int max) override {
 +        DWORD n = 0;
-+        if (!ReadFile(h_, buf, static_cast<DWORD>(max), &n, nullptr)) {
++        if (!overlapped_io(false, buf, static_cast<DWORD>(max), &n)) {
 +            // 对端关闭或管道断开一律按 EOF 处理，交给 MessageStream 报 ECLOSED
 +            return 0;
 +        }
@@ -1572,7 +1582,11 @@ index 0000000..7013211
 +        size_t off = 0;
 +        while (off < len) {
 +            DWORD n = 0;
-+            if (!WriteFile(h_, data + off, static_cast<DWORD>(len - off), &n, nullptr)) return false;
++            if (!overlapped_io(true, const_cast<uint8_t *>(data) + off,
++                               static_cast<DWORD>(len - off), &n)) {
++                std::fprintf(stderr, "[llama-ipc] pipe write failed (%lu)\n", last_error_);
++                return false;
++            }
 +            if (n == 0) return false;
 +            off += n;
 +        }
@@ -1582,19 +1596,56 @@ index 0000000..7013211
 +    void close() override {
 +        if (closed_.exchange(true)) return;
 +        if (h_ != INVALID_HANDLE_VALUE) {
-+            if (server_) {
-+                FlushFileBuffers(h_);
-+                DisconnectNamedPipe(h_);
-+            }
++            // 先取消挂起的读写，否则 DisconnectNamedPipe 会等对端读完
++            CancelIoEx(h_, nullptr);
++            if (server_) DisconnectNamedPipe(h_);
 +            CloseHandle(h_);
 +            h_ = INVALID_HANDLE_VALUE;
 +        }
++        if (read_ov_.hEvent)  { CloseHandle(read_ov_.hEvent);  read_ov_.hEvent  = nullptr; }
++        if (write_ov_.hEvent) { CloseHandle(write_ov_.hEvent); write_ov_.hEvent = nullptr; }
 +    }
 +
 +private:
++    // 单次 OVERLAPPED I/O：提交 → 若 pending 则等事件 → 取结果
++    bool overlapped_io(bool is_write, uint8_t * data, DWORD len, DWORD * got) {
++        OVERLAPPED & ov = is_write ? write_ov_ : read_ov_;
++        std::mutex & mu = is_write ? write_mu_ : read_mu_;
++        std::lock_guard<std::mutex> lock(mu);
++
++        ResetEvent(ov.hEvent);
++        ov.Offset = 0;
++        ov.OffsetHigh = 0;
++
++        BOOL ok = is_write ? WriteFile(h_, data, len, got, &ov)
++                           : ReadFile(h_, data, len, got, &ov);
++        if (!ok) {
++            last_error_ = GetLastError();
++            if (last_error_ != ERROR_IO_PENDING) return false;
++        }
++        // 同步完成时 hEvent 已被置位，两种路径统一等事件
++        if (WaitForSingleObject(ov.hEvent, INFINITE) != WAIT_OBJECT_0) {
++            last_error_ = GetLastError();
++            return false;
++        }
++        DWORD transferred = 0;
++        if (!GetOverlappedResult(h_, &ov, &transferred, FALSE)) {
++            last_error_ = GetLastError();
++            // 对端关闭：ERROR_BROKEN_PIPE / ERROR_HANDLE_EOF / ERROR_OPERATION_ABORTED
++            return false;
++        }
++        *got = transferred;
++        return true;
++    }
++
 +    HANDLE h_;
 +    bool   server_;
 +    std::atomic<bool> closed_{false};
++    OVERLAPPED read_ov_{};
++    OVERLAPPED write_ov_{};
++    std::mutex read_mu_;
++    std::mutex write_mu_;
++    DWORD last_error_ = 0;
 +};
 +
 +static HANDLE create_named_pipe(const std::string & name) {
@@ -1607,11 +1658,26 @@ index 0000000..7013211
 +    }
 +    HANDLE h = CreateNamedPipeW(
 +        wname.c_str(),
-+        PIPE_ACCESS_DUPLEX,
++        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
 +        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
 +        1, 1 << 16, 1 << 16, 0, nullptr);
 +    if (h == INVALID_HANDLE_VALUE) return h;
-+    if (!ConnectNamedPipe(h, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
++    // overlapped 句柄上的 ConnectNamedPipe 必须走事件等待
++    OVERLAPPED ov{};
++    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++    BOOL ok = ConnectNamedPipe(h, &ov);
++    if (!ok) {
++        DWORD err = GetLastError();
++        if (err == ERROR_IO_PENDING) {
++            WaitForSingleObject(ov.hEvent, INFINITE);
++            DWORD dummy = 0;
++            ok = GetOverlappedResult(h, &ov, &dummy, FALSE);
++        } else if (err == ERROR_PIPE_CONNECTED) {
++            ok = TRUE;
++        }
++    }
++    CloseHandle(ov.hEvent);
++    if (!ok) {
 +        CloseHandle(h);
 +        return INVALID_HANDLE_VALUE;
 +    }
@@ -1629,7 +1695,7 @@ index 0000000..7013211
 +    }
 +    for (int attempt = 0; attempt < 30; attempt++) {
 +        HANDLE h = CreateFileW(wname.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-+                               OPEN_EXISTING, 0, nullptr);
++                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
 +        if (h != INVALID_HANDLE_VALUE) return h;
 +        if (GetLastError() == ERROR_PIPE_BUSY) {
 +            WaitNamedPipeW(wname.c_str(), 1000);
