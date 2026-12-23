@@ -47,6 +47,7 @@ class MessageStream:
         'message'      -> callback(data: bytes)
         'error'        -> callback(err: Exception | str)
         'syncComplete' -> callback()
+        'close'        -> callback()（流关闭/销毁时广播一次，供上层结算在途请求）
     """
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
@@ -67,6 +68,8 @@ class MessageStream:
         self._send_lock = asyncio.Lock()
         self._listeners = {}
         self._closed = False
+        self._destroyed = False
+        self._close_notified = False
         self._sync_event = asyncio.Event()  # 发送门控：非协议模式时置位
         self._sync_event.set()
         self._sync_task = None
@@ -93,7 +96,7 @@ class MessageStream:
             await self._sync_event.wait()
         async with self._send_lock:
             if self._closed:
-                raise ConnectionError('Stream is not connected')
+                raise StreamError('Stream is not connected', 'ECLOSED')
             frame = self._build_frame(data)
             self._writer.write(frame)
             await self._writer.drain()
@@ -113,7 +116,7 @@ class MessageStream:
         try:
             async with self._send_lock:
                 if self._closed:
-                    raise ConnectionError('Stream is not connected')
+                    raise StreamError('Stream is not connected', 'ECLOSED')
                 self._writer.write(self._build_frame(ERROR_HEADER + bytes([code])))
                 await self._writer.drain()
         except Exception as err:
@@ -126,7 +129,7 @@ class MessageStream:
         try:
             async with self._send_lock:
                 if self._closed:
-                    raise ConnectionError('Stream is not connected')
+                    raise StreamError('Stream is not connected', 'ECLOSED')
                 self._writer.write(frame)
                 await self._writer.drain()
         except Exception as err:
@@ -171,10 +174,35 @@ class MessageStream:
             if not self._closed:
                 self._emit('error', StreamError(str(err), 'ESOCKET'))
         finally:
-            if not self._closed:
-                self._emit('error', StreamError('Connection closed', 'ECLOSED'))
+            self._fail_closed('Connection closed')
+
+    def _fail_closed(self, reason: str):
+        """读循环结束/对端关闭时的统一收口（对齐 JS _failClosed）。
+
+        幂等：置关闭态、唤醒重同步门控、清空缓冲、广播 close 一次并上报 ECLOSED。
+        """
+        if self._closed:
+            return
+        self._closed = True
+        self._cancel_sync_watch()
+        self._protocol_mode = False
+        self._sync_event.set()  # 唤醒门控中的发送方，使其以 ECLOSED 失败
+        self._clear_buffer()
+        self._expected_length = None
+        self._notify_close()
+        self._emit('error', StreamError(reason, 'ECLOSED'))
+
+    def _notify_close(self, emit_close_event: bool = True):
+        """广播一次 close 事件，保证上层能结算在途请求（幂等）。"""
+        if self._close_notified:
+            return
+        self._close_notified = True
+        if emit_close_event and self._listeners.get('close'):
+            self._emit('close')
 
     def _on_data(self, data: bytes):
+        if self._closed:
+            return
         self._buffer.extend(data)
 
         if self._buf_len() > self.max_buffer_size:
@@ -305,6 +333,8 @@ class MessageStream:
 
     def reset(self):
         """清空接收状态并进入协议模式，等待对端 RESET_CONFIRM。"""
+        if self._closed:
+            return
         print('[MessageStream] Resetting stream state')
         self._clear_buffer()
         self._expected_length = None
@@ -323,18 +353,23 @@ class MessageStream:
         }
 
     async def destroy(self):
-        if self._closed:
+        if self._destroyed:
             return
+        self._destroyed = True
         self._closed = True
         self._cancel_sync_watch()
+        self._protocol_mode = False
         self._sync_event.set()  # 唤醒门控中的发送方，使其以 ECLOSED 失败
-        self._read_task.cancel()
+        self._clear_buffer()
+        self._expected_length = None
+        self._notify_close(True)
+        if self._read_task is not None and not self._read_task.done():
+            self._read_task.cancel()
         try:
             self._writer.close()
             await self._writer.wait_closed()
         except Exception:
             pass
-        self._clear_buffer()
         self._listeners.clear()
         print('[MessageStream] Destroyed')
 

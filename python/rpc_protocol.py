@@ -45,6 +45,33 @@ class RpcError(Exception):
         super().__init__(str(error))
 
 
+def describe_remote_error(err):
+    """把 handler 抛出的任意对象转成对端可读的错误文本（对齐 JS describeRemoteError）。
+
+    直接 str() 非异常对象常得到空串或无信息文本，这里按 message / JSON / 字符串降级。
+    """
+    if err is None:
+        return '未知错误'
+    if isinstance(err, str):
+        return err
+    message = getattr(err, 'message', None)
+    if isinstance(message, str) and message:
+        return message
+    if isinstance(err, (dict, list)):
+        try:
+            encoded = json.dumps(err, ensure_ascii=False, separators=(',', ':'))
+            if encoded and encoded != '{}':
+                return encoded
+        except Exception:
+            pass
+    if isinstance(err, BaseException):
+        text = str(err)
+        if text:
+            return text
+        return err.__class__.__name__ or '未知错误'
+    return str(err)
+
+
 def serialize(msg_type: int, content_type: int, msg_id: str, data) -> bytes:
     header = bytes([msg_type, content_type]) + uuid.UUID(msg_id).bytes
     if content_type == CONTENT_TYPES['TEXT']:
@@ -127,6 +154,8 @@ class RpcProtocol:
         self.pending_requests = {}
         self._listeners = {}
         self._destroyed = False
+        self._stream_closed = False
+        self._unauth_event_warned = False
 
         # v1.1：心跳与可选 HELLO 握手（PROTOCOL.md §8.1/§8.2，单位秒）
         self.heartbeat_interval = heartbeat_interval
@@ -153,6 +182,7 @@ class RpcProtocol:
 
         message_stream.on('message', self._handle_message)
         message_stream.on('error', self._on_stream_error)
+        message_stream.on('close', self._on_stream_close)
 
     # ========== 事件 ==========
     def on(self, event, callback):
@@ -171,6 +201,22 @@ class RpcProtocol:
     def _on_stream_error(self, error):
         self._handle_stream_error(error)
         self._emit('error', error)
+
+    def _on_stream_close(self):
+        # 流被显式销毁或对端关闭：结算所有在途请求，并停掉心跳，避免残留任务
+        if self._destroyed:
+            return
+        self._stream_closed = True
+        self._handle_stream_error(RpcError('stream closed', code='ECLOSED'))
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            self._heartbeat_task = None
+
+    def _ensure_open(self):
+        if self._destroyed or self.message_stream is None:
+            raise RpcError('RPC Protocol destroyed', code='ECLOSED')
+        if self._stream_closed:
+            raise RpcError('stream closed', code='ECLOSED')
 
     def _handle_stream_error(self, error):
         message = str(error) or 'Connection error'
@@ -194,7 +240,7 @@ class RpcProtocol:
         try:
             while not self._destroyed:
                 await asyncio.sleep(self.heartbeat_interval)
-                if self._destroyed or self.heartbeat_disabled_reason:
+                if self._destroyed or self._stream_closed or self.heartbeat_disabled_reason:
                     return
                 if self.heartbeat_require_capability and 'ping' not in (self.peer_capabilities or []):
                     continue
@@ -260,6 +306,7 @@ class RpcProtocol:
 
     async def hello(self, timeout=None):
         """显式握手：启用鉴权时调用方必须先 await hello() 再发业务请求；同时完成能力协商。"""
+        self._ensure_open()
         msg_id = str(uuid.uuid4())
         future = asyncio.get_event_loop().create_future()
         self.pending_requests[msg_id] = future
@@ -271,13 +318,16 @@ class RpcProtocol:
         except Exception as err:
             self.pending_requests.pop(msg_id, None)
             if not future.done():
-                future.set_exception(err)
+                future.set_exception(RpcError(f'send failed: {err}',
+                                              code=getattr(err, 'code', None) or 'ESEND'))
         result = await self._wait_pending(msg_id, future, 'hello', timeout)
         self._auth_sent = True
         return result
 
     # ========== 接收处理 ==========
     def _handle_message(self, buffer: bytes):
+        if self._destroyed:
+            return
         self._last_received = time.monotonic()  # 任何入站消息都刷新心跳活动时刻
         try:
             msg = deserialize(buffer)
@@ -295,7 +345,11 @@ class RpcProtocol:
                 self._handle_response(msg['id'], msg['content'])
             elif msg['type'] == TYPES['EVENT']:
                 if self.required_token and not self._authenticated:
-                    return  # 未鉴权事件丢弃
+                    # 未鉴权事件丢弃。每个会话提示一次，不刷日志。
+                    if not self._unauth_event_warned:
+                        self._unauth_event_warned = True
+                        print('[RpcProtocol] 收到未握手对端的事件，已丢弃（子进程需先 HELLO 握手）')
+                    return
                 self._emit('event', {'contentType': msg['contentType'], 'content': msg['content']})
             elif msg['type'] == TYPES['PING']:
                 asyncio.get_event_loop().create_task(self._send_pong(msg['id']))
@@ -375,7 +429,7 @@ class RpcProtocol:
                 content_type = CONTENT_TYPES['BINARY']
             await self.send_response(msg_id, result, content_type)
         except Exception as err:
-            await self.send_response(msg_id, {'error': str(err)})
+            await self.send_response(msg_id, {'error': describe_remote_error(err)})
 
     def _handle_response(self, msg_id: str, response):
         pending = self.pending_requests.pop(msg_id, None)
@@ -387,8 +441,12 @@ class RpcProtocol:
 
     # ========== 发送 ==========
     async def send_raw(self, msg_type: int, content_type: int, msg_id: str, data):
+        if self._destroyed:
+            raise RpcError('RPC Protocol destroyed', code='ECLOSED')
+        if self._stream_closed:
+            raise RpcError('stream closed', code='ECLOSED')
         if self.message_stream is None:
-            raise RuntimeError('messageStream is not initialized')
+            raise RpcError('messageStream is not initialized', code='ECLOSED')
         message = serialize(msg_type, content_type, msg_id, data)
         await self.message_stream.send(message)
 
@@ -417,6 +475,7 @@ class RpcProtocol:
     async def send_request(self, method: str, params=None, to=None, timeout=None):
         """发送 JSON 请求并等待响应。params 为列表时展开为多参数。
         timeout 为秒；None 用 default_timeout，0 关闭超时。"""
+        self._ensure_open()
         await self._ensure_auth()
         msg_id = str(uuid.uuid4())
         future = asyncio.get_event_loop().create_future()
@@ -429,11 +488,13 @@ class RpcProtocol:
         except Exception as err:
             self.pending_requests.pop(msg_id, None)
             if not future.done():
-                future.set_exception(err)
+                future.set_exception(RpcError(f'send failed: {err}',
+                                              code=getattr(err, 'code', None) or 'ESEND'))
         return await self._wait_pending(msg_id, future, method, timeout)
 
     async def send_request_binary(self, method: str, buffer: bytes, *args, timeout=None):
         """发送二进制请求并等待响应。服务端 handler 收到 [buffer, *args]。"""
+        self._ensure_open()
         await self._ensure_auth()
         msg_id = str(uuid.uuid4())
         future = asyncio.get_event_loop().create_future()
@@ -444,7 +505,8 @@ class RpcProtocol:
         except Exception as err:
             self.pending_requests.pop(msg_id, None)
             if not future.done():
-                future.set_exception(err)
+                future.set_exception(RpcError(f'send failed: {err}',
+                                              code=getattr(err, 'code', None) or 'ESEND'))
         return await self._wait_pending(msg_id, future, method, timeout)
 
     async def send_response(self, msg_id: str, response, content_type: int = CONTENT_TYPES['JSON']):
@@ -473,7 +535,7 @@ class RpcProtocol:
             self._heartbeat_task = None
         for pending in self.pending_requests.values():
             if not pending.done():
-                pending.set_exception(RpcError('RPC Protocol destroyed'))
+                pending.set_exception(RpcError('RPC Protocol destroyed', code='ECLOSED'))
         self.pending_requests.clear()
         if self.message_stream is not None:
             await self.message_stream.destroy()

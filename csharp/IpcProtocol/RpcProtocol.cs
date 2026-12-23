@@ -83,6 +83,8 @@ public sealed class RpcProtocol : IDisposable
     /// <summary>因能力协商停用心跳的原因；null 表示心跳正常。</summary>
     public string? HeartbeatDisabledReason { get; private set; }
     private readonly SemaphoreSlim _authLock = new(1, 1);
+    private volatile bool _streamClosed;
+    private bool _unauthEventWarned;
 
     public RpcProtocol(MessageStream messageStream, TimeSpan? heartbeatInterval = null,
         TimeSpan? heartbeatTimeout = null, string? authToken = null, string? requiredToken = null,
@@ -97,6 +99,8 @@ public sealed class RpcProtocol : IDisposable
         Capabilities = capabilities ?? DefaultCapabilities;
         _messageStream.Message += OnMessage;
         _messageStream.Error += OnStreamError;
+        _messageStream.Close += OnStreamClose;
+        _streamClosed = _messageStream.IsClosed;
         // 先挂好监听器再启动读循环，避免早到消息在注册前被分发的竞态
         _messageStream.Start();
         if (HeartbeatInterval > TimeSpan.Zero)
@@ -110,18 +114,16 @@ public sealed class RpcProtocol : IDisposable
 
     private async Task HeartbeatLoopAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && !_disposed)
+        while (!ct.IsCancellationRequested && !_disposed && !_streamClosed)
         {
             try { await Task.Delay(HeartbeatInterval, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { return; }
-            if (_disposed || HeartbeatDisabledReason != null) return;
+            if (_disposed || _streamClosed || HeartbeatDisabledReason != null) return;
             long silent = Environment.TickCount64 - Interlocked.Read(ref _lastReceivedTicks);
             if (HeartbeatTimeout > TimeSpan.Zero && silent >= (long)HeartbeatTimeout.TotalMilliseconds)
             {
                 var err = new RpcException($"heartbeat timeout: no data for {silent}ms", "EHEARTBEAT");
-                foreach (var key in _pendingRequests.Keys)
-                    if (_pendingRequests.TryRemove(key, out var pending))
-                        pending.TrySetException(err);
+                RejectPending(err.Message, err.Code);
                 Error?.Invoke(err);
                 Dispose();
                 return;
@@ -200,6 +202,7 @@ public sealed class RpcProtocol : IDisposable
     /// <summary>显式握手：启用鉴权时调用方必须先 await HelloAsync() 再发业务请求。</summary>
     public async Task<object?> HelloAsync(TimeSpan? timeout = null)
     {
+        ThrowIfClosed();
         var id = Guid.NewGuid().ToString();
         var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pendingRequests[id] = tcs;
@@ -211,7 +214,7 @@ public sealed class RpcProtocol : IDisposable
         catch (Exception err)
         {
             _pendingRequests.TryRemove(id, out _);
-            tcs.TrySetException(err);
+            tcs.TrySetException(WrapSendError(err));
         }
         return await WaitPendingAsync(id, tcs, "hello", timeout).ConfigureAwait(false);
     }
@@ -286,6 +289,7 @@ public sealed class RpcProtocol : IDisposable
 
     private void OnMessage(byte[] buffer)
     {
+        if (_disposed) return;
         Interlocked.Exchange(ref _lastReceivedTicks, Environment.TickCount64);  // 任何入站消息刷新心跳活动
         try
         {
@@ -307,7 +311,16 @@ public sealed class RpcProtocol : IDisposable
                     HandleResponse(id, content);
                     break;
                 case Types.Event:
-                    if (!string.IsNullOrEmpty(RequiredToken) && !_authenticated) break;  // 未鉴权事件丢弃
+                    if (!string.IsNullOrEmpty(RequiredToken) && !_authenticated)
+                    {
+                        // 未鉴权事件丢弃。每个会话提示一次，不刷日志。
+                        if (!_unauthEventWarned)
+                        {
+                            _unauthEventWarned = true;
+                            Console.Error.WriteLine("[RpcProtocol] 收到未握手对端的事件，已丢弃（子进程需先 HELLO 握手）");
+                        }
+                        break;
+                    }
                     Event?.Invoke(new RpcEvent { ContentType = (ContentType)contentType, Content = content });
                     break;
                 case Types.Ping:
@@ -410,7 +423,7 @@ public sealed class RpcProtocol : IDisposable
         }
         catch (Exception err)
         {
-            await SendResponseBytesAsync(id, JsonPayload.Error(err.Message)).ConfigureAwait(false);
+            await SendResponseBytesAsync(id, JsonPayload.Error(DescribeRemoteError(err))).ConfigureAwait(false);
         }
     }
 
@@ -466,12 +479,69 @@ public sealed class RpcProtocol : IDisposable
     private void OnStreamError(Exception error)
     {
         string? code = (error as StreamException)?.Code;  // 错误码透传（ERESYNC/ERESYNC_TIMEOUT 等）
+        RejectPending($"Request failed: {error.Message}", code);
+        Error?.Invoke(error);
+    }
+
+    private void OnStreamClose()
+    {
+        // 流被显式销毁或对端关闭：结算所有在途请求，并停掉心跳，避免残留任务
+        if (_disposed) return;
+        _streamClosed = true;
+        RejectPending("stream error: stream closed", "ECLOSED");
+        try { _heartbeatCts?.Cancel(); } catch { /* ignore */ }
+    }
+
+    private void RejectPending(string message, string? code)
+    {
         foreach (var key in _pendingRequests.Keys)
         {
             if (_pendingRequests.TryRemove(key, out var pending))
-                pending.TrySetException(new RpcException($"Request failed: {error.Message}", code));
+                pending.TrySetException(new RpcException(message, code));
         }
-        Error?.Invoke(error);
+    }
+
+    private void ThrowIfClosed()
+    {
+        if (_disposed) throw new RpcException("RPC Protocol destroyed", "ECLOSED");
+        if (_streamClosed) throw new RpcException("stream closed", "ECLOSED");
+    }
+
+    private static RpcException WrapSendError(Exception err)
+    {
+        string? code = (err as RpcException)?.Code ?? (err as StreamException)?.Code ?? "ESEND";
+        return new RpcException($"send failed: {err.Message}", code);
+    }
+
+    /// <summary>把 handler 抛出的异常/对象转成对端可读的错误文本（对齐 JS describeRemoteError）。</summary>
+    internal static string DescribeRemoteError(object? err)
+    {
+        if (err is null) return "未知错误";
+        if (err is string s) return s;
+        if (err is JsonElement je)
+        {
+            if (je.ValueKind == JsonValueKind.String) return je.GetString() ?? string.Empty;
+            if (je.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return "未知错误";
+            if (je.ValueKind == JsonValueKind.Object && je.TryGetProperty("message", out var msg)
+                && msg.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(msg.GetString()))
+                return msg.GetString()!;
+            var raw = je.GetRawText();
+            if (!string.IsNullOrEmpty(raw) && raw != "{}") return raw;
+            return je.ToString();
+        }
+        if (err is Exception ex)
+        {
+            if (!string.IsNullOrEmpty(ex.Message)) return ex.Message;
+            return ex.GetType().Name;
+        }
+        try
+        {
+            var json = Encoding.UTF8.GetString(JsonPayload.Serialize(err));
+            if (!string.IsNullOrEmpty(json) && json != "{}" && json != "null") return json;
+        }
+        catch { /* AOT / 不可序列化：落到 ToString */ }
+        var text = err.ToString();
+        return string.IsNullOrEmpty(text) ? err.GetType().Name : text;
     }
 
     // ========== 发送 ==========
@@ -482,10 +552,11 @@ public sealed class RpcProtocol : IDisposable
     }
 
     /// <summary>直接发送已编码载荷（协议内部报文与 AOT 场景用这条路径）。</summary>
-    public Task SendRawBytesAsync(byte type, byte contentType, string id, byte[] payload)
+    public async Task SendRawBytesAsync(byte type, byte contentType, string id, byte[] payload)
     {
-        var stream = _messageStream ?? throw new InvalidOperationException("messageStream is not initialized");
-        return stream.SendAsync(SerializeRaw(type, contentType, id, payload));
+        ThrowIfClosed();
+        var stream = _messageStream ?? throw new RpcException("messageStream is not initialized", "ECLOSED");
+        await stream.SendAsync(SerializeRaw(type, contentType, id, payload)).ConfigureAwait(false);
     }
 
     private static byte[] SerializePayload(byte contentType, object? data) => contentType switch
@@ -531,6 +602,7 @@ public sealed class RpcProtocol : IDisposable
     /// timeout 为 null 用 DefaultTimeout，TimeSpan.Zero 关闭超时。</summary>
     public async Task<object?> SendRequestAsync(string method, object? parameters = null, string? to = null, TimeSpan? timeout = null)
     {
+        ThrowIfClosed();
         await EnsureAuthAsync().ConfigureAwait(false);
         var id = Guid.NewGuid().ToString();
         var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -543,7 +615,7 @@ public sealed class RpcProtocol : IDisposable
         catch (Exception err)
         {
             _pendingRequests.TryRemove(id, out _);
-            tcs.TrySetException(err);
+            tcs.TrySetException(WrapSendError(err));
         }
         return await WaitPendingAsync(id, tcs, method, timeout).ConfigureAwait(false);
     }
@@ -572,6 +644,7 @@ public sealed class RpcProtocol : IDisposable
     /// <summary>发送二进制请求并等待响应；TimeSpan.Zero 关闭超时。</summary>
     public async Task<object?> SendRequestBinaryWithTimeoutAsync(TimeSpan timeout, string method, byte[] data, params object?[] args)
     {
+        ThrowIfClosed();
         await EnsureAuthAsync().ConfigureAwait(false);
         var id = Guid.NewGuid().ToString();
         var tcs = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -584,7 +657,7 @@ public sealed class RpcProtocol : IDisposable
         catch (Exception err)
         {
             _pendingRequests.TryRemove(id, out _);
-            tcs.TrySetException(err);
+            tcs.TrySetException(WrapSendError(err));
         }
         return await WaitPendingAsync(id, tcs, method, timeout).ConfigureAwait(false);
     }
@@ -672,15 +745,12 @@ public sealed class RpcProtocol : IDisposable
         if (_disposed) return;
         _disposed = true;
         _heartbeatCts?.Cancel();
-        foreach (var key in _pendingRequests.Keys)
-        {
-            if (_pendingRequests.TryRemove(key, out var pending))
-                pending.TrySetException(new RpcException("RPC Protocol destroyed"));
-        }
+        RejectPending("RPC Protocol destroyed", "ECLOSED");
         if (_messageStream is not null)
         {
             _messageStream.Message -= OnMessage;
             _messageStream.Error -= OnStreamError;
+            _messageStream.Close -= OnStreamClose;
             _messageStream.Dispose();
             _messageStream = null;
         }

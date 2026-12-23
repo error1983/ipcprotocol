@@ -41,6 +41,7 @@ public class MessageStream implements Closeable {
     public interface MessageListener { void onMessage(byte[] data); }
     public interface ErrorListener { void onError(Exception err); }
     public interface SyncCompleteListener { void onSyncComplete(); }
+    public interface CloseListener { void onClose(); }
 
     private static final long PROTOCOL_HEADER = 0xFFFFFFFFL;
     private static final long ERROR_HEADER = 0xEEEEEEEEL;
@@ -71,12 +72,14 @@ public class MessageStream implements Closeable {
 
     private final Object sendLock = new Object();
     private volatile boolean closed = false;
+    private boolean closeNotified = false;
     private Thread readThread;
     private boolean started = false;
 
     private final List<MessageListener> messageListeners = new ArrayList<>();
     private final List<ErrorListener> errorListeners = new ArrayList<>();
     private final List<SyncCompleteListener> syncListeners = new ArrayList<>();
+    private final List<CloseListener> closeListeners = new ArrayList<>();
 
     public MessageStream(InputStream in, OutputStream out) {
         this(in, out, true, 256L * 1024 * 1024);
@@ -109,6 +112,7 @@ public class MessageStream implements Closeable {
     public void addMessageListener(MessageListener l) { synchronized (messageListeners) { messageListeners.add(l); } }
     public void addErrorListener(ErrorListener l) { synchronized (errorListeners) { errorListeners.add(l); } }
     public void addSyncCompleteListener(SyncCompleteListener l) { synchronized (syncListeners) { syncListeners.add(l); } }
+    public void addCloseListener(CloseListener l) { synchronized (closeListeners) { closeListeners.add(l); } }
 
     /** 流是否已关闭。 */
     public boolean isClosed() { return closed; }
@@ -137,6 +141,19 @@ public class MessageStream implements Closeable {
         }
     }
 
+    /** 广播一次 close 事件，保证上层能结算在途请求（幂等）。 */
+    private void notifyClose() {
+        synchronized (this) {
+            if (closeNotified) return;
+            closeNotified = true;
+        }
+        List<CloseListener> copy;
+        synchronized (closeListeners) { copy = new ArrayList<>(closeListeners); }
+        for (CloseListener l : copy) {
+            try { l.onClose(); } catch (Exception e) { System.err.println("[MessageStream] listener error: " + e); }
+        }
+    }
+
     // ========== 发送 ==========
 
     /** 发送一条消息（带长度头与可选 CRC），并发调用按序串行化。
@@ -151,7 +168,7 @@ public class MessageStream implements Closeable {
             }
         }
         synchronized (sendLock) {
-            if (closed) throw new IOException("Stream is not connected");
+            if (closed) throw new StreamException("Stream is not connected", "ECLOSED");
             out.write(buildFrame(data));
             out.flush();
         }
@@ -179,7 +196,7 @@ public class MessageStream implements Closeable {
         byte[] errorData = new byte[] { (byte) 0xEE, (byte) 0xEE, (byte) 0xEE, (byte) 0xEE, (byte) code };
         try {
             synchronized (sendLock) {
-                if (closed) throw new IOException("Stream is not connected");
+                if (closed) throw new StreamException("Stream is not connected", "ECLOSED");
                 out.write(buildFrame(errorData));
                 out.flush();
             }
@@ -197,7 +214,7 @@ public class MessageStream implements Closeable {
         System.arraycopy(data, 0, frame, 8, data.length);
         try {
             synchronized (sendLock) {
-                if (closed) throw new IOException("Stream is not connected");
+                if (closed) throw new StreamException("Stream is not connected", "ECLOSED");
                 out.write(frame);
                 out.flush();
             }
@@ -262,10 +279,27 @@ public class MessageStream implements Closeable {
         } catch (IOException err) {
             if (!closed) emitError(new StreamException(err.getMessage(), "ESOCKET"));
         }
-        if (!closed) emitError(new StreamException("Connection closed", "ECLOSED"));
+        if (!closed) failClosed("Connection closed");
+    }
+
+    /** 读循环结束/对端关闭时的统一收口（对齐 JS _failClosed）。
+     * 幂等：置关闭态、唤醒重同步门控、清空缓冲、广播 close 一次并上报 ECLOSED。 */
+    private void failClosed(String reason) {
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            protocolMode = false;
+            syncGeneration++;
+            clearBuffer();
+            expectedLength = null;
+            notifyAll();  // 唤醒门控中的发送方，使其以 ECLOSED 失败
+        }
+        notifyClose();
+        emitError(new StreamException(reason, "ECLOSED"));
     }
 
     private void onData(byte[] data, int n) {
+        if (closed) return;
         append(data, n);
 
         if (bufLen() > maxBufferSize) {
@@ -400,6 +434,7 @@ public class MessageStream implements Closeable {
 
     /** 清空接收状态并进入协议模式，等待对端 RESET_CONFIRM。 */
     public synchronized void reset() {
+        if (closed) return;
         System.out.println("[MessageStream] Resetting stream state");
         clearBuffer();
         expectedLength = null;
@@ -414,21 +449,22 @@ public class MessageStream implements Closeable {
 
     @Override
     public void close() {
-        if (closed) return;
-        closed = true;
         synchronized (this) {
+            if (closed) return;
+            closed = true;
+            protocolMode = false;
             syncGeneration++;
-            notifyAll();  // 唤醒门控中的发送方，使其以 ECLOSED 失败
-        }
-        try { in.close(); } catch (IOException ignored) {}
-        try { out.close(); } catch (IOException ignored) {}
-        synchronized (this) {
             clearBuffer();
             expectedLength = null;
+            notifyAll();  // 唤醒门控中的发送方，使其以 ECLOSED 失败
         }
+        notifyClose();
+        try { in.close(); } catch (IOException ignored) {}
+        try { out.close(); } catch (IOException ignored) {}
         synchronized (messageListeners) { messageListeners.clear(); }
         synchronized (errorListeners) { errorListeners.clear(); }
         synchronized (syncListeners) { syncListeners.clear(); }
+        synchronized (closeListeners) { closeListeners.clear(); }
         System.out.println("[MessageStream] Destroyed");
     }
 

@@ -41,6 +41,7 @@
 - **默认鉴权**：`NativeService` 默认生成每实例 token 并经 `IPC_TOKEN` 下发；未握手请求回 `Unauthorized`、连续 5 次才断链；握手失败在 ack 落地后 300ms 断链；
 - **自动握手**：Python / C# / Java / Go / Rust / C++ / C 在首个业务请求前自动 `hello()`，并发首请求只握手一次；
 - **进程守护**：Node `NativeService` 指数退避（500ms→30s）+ 崩溃/重启/放弃事件；Python / C# / Java 各提供同语义 `Supervisor`；
+- **优雅停止与串行重启**：Node `NativeService.stop()` 优先经 `__shutdown` RPC 让子进程自退，未注册或链路已断立即转强杀，`stopAndWait()` / `restart()` 等旧进程停稳再继续；
 - **多客户端会话**：主会话 + `callTo` 精确路由 + `broadcastText` 广播，主会话断开自动切换；
 - **token 热轮换**：`rotateToken({ graceMs })` 新旧 token 并存、宽限期后自动吊销，已握手会话不受影响；
 - **跨平台**：Windows（Winsock / 命名管道）与 Linux（POSIX socket / Unix domain socket）同一份源码编译运行；

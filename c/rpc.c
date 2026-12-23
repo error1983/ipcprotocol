@@ -67,6 +67,7 @@ struct RpcProtocol {
     int active; /* 进行中的请求处理线程数 */
     pthread_cond_t active_cv;
     int closed;
+    int stream_closed;
     int default_timeout_ms; /* 默认 RPC 超时，对齐 JS 修复版 15s；0 关闭 */
     /* v1.1：心跳与 HELLO 握手 */
     int heartbeat_interval_ms;
@@ -86,6 +87,7 @@ struct RpcProtocol {
     int hb_disabled;
     char hb_reason[160];
     int unauth_hits;
+    int unauth_event_warned;
     /* v1.1.3：首个业务请求前自动握手（P2） */
     int auth_sent;
     pthread_mutex_t auth_mu;
@@ -251,6 +253,37 @@ static void reject_all(RpcProtocol* rpc, const char* msg, const char* code) {
         deliver(p, NULL, json_str(msg), 0, code);
         p = next;
     }
+}
+
+/* 关闭态检查：0=可发送；1=协议已销毁；2=流已关闭（对齐 JS _track/_sendAndTrack 守卫）。 */
+static int rpc_close_state(RpcProtocol* rpc) {
+    pthread_mutex_lock(&rpc->mu);
+    int destroyed = rpc->closed;
+    int streamClosed = rpc->stream_closed;
+    pthread_mutex_unlock(&rpc->mu);
+    if (destroyed) return 1;
+    if (streamClosed || ms_is_closed(rpc->ms)) return 2;
+    return 0;
+}
+
+static RpcResult rpc_closed_result(int state) {
+    RpcResult r = {NULL, json_str(state == 1 ? "RPC Protocol destroyed" : "stream closed"), 0, "ECLOSED"};
+    return r;
+}
+
+/* 发送失败统一包装：关闭态按 ECLOSED，否则 ESEND（对齐 JS send failed 包装）。 */
+static RpcResult rpc_send_failed_result(RpcProtocol* rpc) {
+    int state = rpc_close_state(rpc);
+    if (state == 1) {
+        RpcResult r = {NULL, json_str("RPC Protocol destroyed"), 0, "ECLOSED"};
+        return r;
+    }
+    if (state == 2) {
+        RpcResult r = {NULL, json_str("send failed: Stream is not connected"), 0, "ECLOSED"};
+        return r;
+    }
+    RpcResult r = {NULL, json_str("send failed"), 0, "ESEND"};
+    return r;
 }
 
 /* ---- 请求处理 ---- */
@@ -547,8 +580,8 @@ static void* heartbeat_thread(void* arg) {
         ts.tv_sec += rpc->heartbeat_interval_ms / 1000;
         ts.tv_nsec += (long)(rpc->heartbeat_interval_ms % 1000) * 1000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        while (!rpc->closed && pthread_cond_timedwait(&rpc->hb_cv, &rpc->mu, &ts) != ETIMEDOUT) {}
-        int closed = rpc->closed;
+        while (!rpc->closed && !rpc->stream_closed && pthread_cond_timedwait(&rpc->hb_cv, &rpc->mu, &ts) != ETIMEDOUT) {}
+        int closed = rpc->closed || rpc->stream_closed;
         int disabled = rpc->hb_disabled;
         long long last = rpc->last_received_ms;
         int timeout = rpc->heartbeat_timeout_ms;
@@ -584,6 +617,10 @@ static void* heartbeat_thread(void* arg) {
 
 static void on_stream_message(void* user, const unsigned char* data, size_t len) {
     RpcProtocol* rpc = (RpcProtocol*)user;
+    pthread_mutex_lock(&rpc->mu);
+    int destroyed = rpc->closed;
+    pthread_mutex_unlock(&rpc->mu);
+    if (destroyed) return;
     if (len < 18) return;
     int msgType = data[0], contentType = data[1];
     char id[37];
@@ -684,7 +721,15 @@ static void on_stream_message(void* user, const unsigned char* data, size_t len)
         int needs_auth = rpc->required_token && rpc->required_token[0];
         void (*cb)(void*, int, JsonValue*) = rpc->event_cb;
         void* cbUser = rpc->event_user;
+        int warn = 0;
+        if (needs_auth && !authed && !rpc->unauth_event_warned) {
+            rpc->unauth_event_warned = 1;
+            warn = 1;
+        }
         pthread_mutex_unlock(&rpc->mu);
+        if (warn) {
+            fprintf(stderr, "[RpcProtocol] 收到未握手对端的事件，已丢弃（子进程需先 HELLO 握手）\n");
+        }
         if ((!needs_auth || authed) && cb) cb(cbUser, contentType, content);
         json_free(content);
     } else {
@@ -695,13 +740,27 @@ static void on_stream_message(void* user, const unsigned char* data, size_t len)
 static void on_stream_error(void* user, const char* msg, const char* code) {
     RpcProtocol* rpc = (RpcProtocol*)user;
     char buf[512];
-    snprintf(buf, sizeof(buf), "Request failed: %s", msg);
-    reject_all(rpc, buf, code);
+    snprintf(buf, sizeof(buf), "Request failed: %s", msg ? msg : "未知错误");
+    reject_all(rpc, buf, (code && code[0]) ? code : "ESTREAM");
     pthread_mutex_lock(&rpc->mu);
     void (*cb)(void*, const char*, const char*) = rpc->error_cb;
     void* cbUser = rpc->error_user;
     pthread_mutex_unlock(&rpc->mu);
     if (cb) cb(cbUser, msg, code);
+}
+
+/* 流已关闭（对端断开/底层关闭）：结算所有在途请求并让心跳退出（对齐 JS _onClose）。 */
+static void on_stream_close(void* user) {
+    RpcProtocol* rpc = (RpcProtocol*)user;
+    pthread_mutex_lock(&rpc->mu);
+    if (rpc->closed || rpc->stream_closed) {
+        pthread_mutex_unlock(&rpc->mu);
+        return;
+    }
+    rpc->stream_closed = 1;
+    pthread_cond_broadcast(&rpc->hb_cv);
+    pthread_mutex_unlock(&rpc->mu);
+    reject_all(rpc, "stream error: stream closed", "ECLOSED");
 }
 
 /* ---- 公共 API ---- */
@@ -726,12 +785,14 @@ RpcProtocol* rpc_create_options(MessageStream* ms, int heartbeatIntervalMs, int 
     /* v1.1.3：区分服务端校验位与客户端握手完成，否则客户端会把自己当作已鉴权而跳过 HELLO */
     rpc->authenticated = !(requiredToken && requiredToken[0]) && !(token && token[0]);
     rpc->last_received_ms = now_ms();
+    rpc->stream_closed = ms_is_closed(ms);
     pthread_mutex_init(&rpc->mu, NULL);
     pthread_mutex_init(&rpc->auth_mu, NULL);
     pthread_cond_init(&rpc->active_cv, NULL);
     pthread_cond_init(&rpc->hb_cv, NULL);
     ms_on_message(ms, on_stream_message, rpc);
     ms_on_error(ms, on_stream_error, rpc);
+    ms_on_close(ms, on_stream_close, rpc);
     ms_start(ms);
     if (heartbeatIntervalMs > 0) {
         rpc->hb_started = 1;
@@ -745,6 +806,8 @@ RpcProtocol* rpc_create(MessageStream* ms) {
 }
 
 RpcResult rpc_hello(RpcProtocol* rpc, int timeoutMs) {
+    int st = rpc_close_state(rpc);
+    if (st) return rpc_closed_result(st);
     if (timeoutMs < 0) timeoutMs = rpc->default_timeout_ms;
     Pending* p = pending_new(rpc);
     JsonValue* payload = json_obj();
@@ -762,8 +825,7 @@ RpcResult rpc_hello(RpcProtocol* rpc, int timeoutMs) {
     free(body);
     if (!ok) {
         pending_remove(rpc, p->id);
-        RpcResult r = {NULL, json_str("send failed"), 0, NULL};
-        return r;
+        return rpc_send_failed_result(rpc);
     }
     return wait_pending(rpc, p, timeoutMs, "hello");
 }
@@ -869,8 +931,7 @@ static RpcResult send_and_wait(RpcProtocol* rpc, Pending* p, int msgType, int co
     free(msg);
     if (!ok) {
         pending_remove(rpc, p->id);
-        RpcResult r = {NULL, json_str("send failed"), 0, NULL};
-        return r;
+        return rpc_send_failed_result(rpc);
     }
     return wait_pending(rpc, p, timeoutMs, method);
 }
@@ -930,8 +991,12 @@ RpcResult rpc_send_request(RpcProtocol* rpc, const char* method, JsonValue* para
 
 RpcResult rpc_send_request_timeout(RpcProtocol* rpc, const char* method, JsonValue* params, const char* to,
                                    int timeoutMs) {
+    int st = rpc_close_state(rpc);
+    if (st) return rpc_closed_result(st);
     RpcResult ar = rpc_ensure_auth(rpc);
     if (ar.error) return ar;
+    st = rpc_close_state(rpc);
+    if (st) return rpc_closed_result(st);
     Pending* p = pending_new(rpc);
     /* 组装 {"method":...,"params":...[,"to":...]}（params 借用，单独 dump） */
     JsonValue* mv = json_str(method);
@@ -966,8 +1031,12 @@ RpcResult rpc_send_request_binary(RpcProtocol* rpc, const char* method,
 RpcResult rpc_send_request_binary_timeout(RpcProtocol* rpc, const char* method,
                                           const unsigned char* data, size_t len, JsonValue* argsArr,
                                           int timeoutMs) {
+    int st = rpc_close_state(rpc);
+    if (st) return rpc_closed_result(st);
     RpcResult ar = rpc_ensure_auth(rpc);
     if (ar.error) return ar;
+    st = rpc_close_state(rpc);
+    if (st) return rpc_closed_result(st);
     Pending* p = pending_new(rpc);
     size_t bodyLen;
     unsigned char* body = encode_binary_request(method, data, len, argsArr, &bodyLen);
@@ -984,6 +1053,7 @@ void rpc_result_free(RpcResult* r) {
 }
 
 int rpc_send_text(RpcProtocol* rpc, const char* text) {
+    if (rpc_close_state(rpc)) return 0;
     char id[37];
     new_uuid(id);
     size_t msgLen;
@@ -994,6 +1064,7 @@ int rpc_send_text(RpcProtocol* rpc, const char* text) {
 }
 
 int rpc_send_json(RpcProtocol* rpc, JsonValue* value) {
+    if (rpc_close_state(rpc)) return 0;
     char id[37];
     new_uuid(id);
     char* body = json_dump(value);
@@ -1006,6 +1077,7 @@ int rpc_send_json(RpcProtocol* rpc, JsonValue* value) {
 }
 
 int rpc_send_binary(RpcProtocol* rpc, const unsigned char* data, size_t len) {
+    if (rpc_close_state(rpc)) return 0;
     char id[37];
     new_uuid(id);
     size_t msgLen;
@@ -1024,7 +1096,7 @@ void rpc_close(RpcProtocol* rpc) {
     rpc->closed = 1;
     pthread_cond_broadcast(&rpc->hb_cv);
     pthread_mutex_unlock(&rpc->mu);
-    reject_all(rpc, "RPC Protocol destroyed", NULL);
+    reject_all(rpc, "RPC Protocol destroyed", "ECLOSED");
     ms_close(rpc->ms);
 }
 

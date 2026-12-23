@@ -45,6 +45,8 @@ public sealed class MessageStream : IDisposable
     public event Action<Exception>? Error;
     /// <summary>重同步完成（收到 RESET_CONFIRM）。</summary>
     public event Action? SyncComplete;
+    /// <summary>流关闭/销毁时广播一次，供上层结算在途请求。</summary>
+    public event Action? Close;
 
     private readonly Stream _stream;
     private readonly bool _enableCRC;
@@ -61,9 +63,14 @@ public sealed class MessageStream : IDisposable
     private Task? _readTask;
     private int _started;
     private volatile bool _disposed;
+    private volatile bool _closed;
+    private int _closeNotified;
     // 发送门控：非协议模式时已完成；Reset 时替换为未完成 TCS
-    private TaskCompletionSource _syncGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile TaskCompletionSource _syncGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenSource? _syncCts;
+
+    /// <summary>流是否已关闭（对端断开、重同步失败或已销毁）。</summary>
+    public bool IsClosed => _closed || _disposed;
 
     public MessageStream(Stream stream, bool enableCRC = true, long maxBufferSize = 256L * 1024 * 1024,
         int syncTimeoutMs = 3000)
@@ -79,7 +86,7 @@ public sealed class MessageStream : IDisposable
     /// 否则读循环可能在监听器注册前就分发早到的消息，造成竞态丢包。</summary>
     public void Start()
     {
-        if (_disposed || Interlocked.Exchange(ref _started, 1) == 1) return;
+        if (_disposed || _closed || Interlocked.Exchange(ref _started, 1) == 1) return;
         _readTask = Task.Run(() => ReadLoopAsync(_cts.Token));
     }
 
@@ -92,13 +99,13 @@ public sealed class MessageStream : IDisposable
         if (data.Length > _maxBufferSize)
             throw new InvalidOperationException("Data size exceeds maximum allowed limit");
 
-        while (_protocolMode && !_disposed)
+        while (_protocolMode && !_disposed && !_closed)
             await _syncGate.Task.ConfigureAwait(false);
 
         await _sendLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_disposed) throw new IOException("Stream is not connected");
+            if (_disposed || _closed) throw new StreamException("Stream is not connected", "ECLOSED");
             var frame = BuildFrame(data);
             await _stream.WriteAsync(frame).ConfigureAwait(false);
             await _stream.FlushAsync().ConfigureAwait(false);
@@ -138,7 +145,7 @@ public sealed class MessageStream : IDisposable
             await _sendLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (_disposed) throw new IOException("Stream is not connected");
+                if (_disposed || _closed) throw new StreamException("Stream is not connected", "ECLOSED");
                 var frame = BuildFrame(errorData);
                 await _stream.WriteAsync(frame).ConfigureAwait(false);
                 await _stream.FlushAsync().ConfigureAwait(false);
@@ -167,7 +174,7 @@ public sealed class MessageStream : IDisposable
             await _sendLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (_disposed) throw new IOException("Stream is not connected");
+                if (_disposed || _closed) throw new StreamException("Stream is not connected", "ECLOSED");
                 await _stream.WriteAsync(frame).ConfigureAwait(false);
                 await _stream.FlushAsync().ConfigureAwait(false);
             }
@@ -245,13 +252,40 @@ public sealed class MessageStream : IDisposable
         catch (OperationCanceledException) { return; }
         catch (Exception err)
         {
-            if (!_disposed) Error?.Invoke(new StreamException(err.Message, "ESOCKET"));
+            if (!_disposed)
+                Error?.Invoke(new StreamException(err.Message, "ESOCKET"));
         }
-        if (!_disposed) Error?.Invoke(new StreamException("Connection closed", "ECLOSED"));
+        if (!_disposed)
+            FailClosed("Connection closed");
+    }
+
+    /// <summary>读循环结束/对端关闭时的统一收口（对齐 JS _failClosed）。
+    /// 幂等：置关闭态、结算重同步门控、清空缓冲、广播 Close 一次并上报 ECLOSED。</summary>
+    private void FailClosed(string reason)
+    {
+        if (_closed) return;
+        _closed = true;
+        _syncCts?.Cancel();
+        _syncCts = null;
+        _protocolMode = false;
+        // 唤醒门控中的发送方，使其以 ECLOSED 失败
+        _syncGate.TrySetException(new StreamException(reason, "ECLOSED"));
+        ClearBuffer();
+        _expectedLength = null;
+        NotifyClose();
+        Error?.Invoke(new StreamException(reason, "ECLOSED"));
+    }
+
+    /// <summary>广播一次 Close 事件，保证上层能结算在途请求（幂等）。</summary>
+    private void NotifyClose()
+    {
+        if (Interlocked.Exchange(ref _closeNotified, 1) == 1) return;
+        try { Close?.Invoke(); } catch { /* ignore */ }
     }
 
     private void OnData(ReadOnlySpan<byte> data)
     {
+        if (_closed || _disposed) return;
         Append(data);
 
         if (_count > _maxBufferSize)
@@ -389,7 +423,7 @@ public sealed class MessageStream : IDisposable
     {
         try { await Task.Delay(_syncTimeoutMs, ct).ConfigureAwait(false); }
         catch (OperationCanceledException) { return; }
-        if (!_protocolMode || _disposed) return;
+        if (!_protocolMode || _disposed || _closed) return;
         ExitProtocolMode();
         Error?.Invoke(new StreamException("resync handshake timeout", "ERESYNC_TIMEOUT"));
         Dispose();
@@ -401,13 +435,16 @@ public sealed class MessageStream : IDisposable
     /// <summary>清空接收状态并进入协议模式，等待对端 RESET_CONFIRM。</summary>
     public void Reset()
     {
+        if (_closed || _disposed) return;
         Console.WriteLine("[MessageStream] Resetting stream state");
         ClearBuffer();
         _expectedLength = null;
         _protocolMode = true;
-        _syncGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _syncCts?.Cancel();
         _syncCts = null;
+        // 重入（连续坏帧 / reset）：先结算旧的握手等待者，避免 _syncGate 永久悬挂
+        _syncGate.TrySetException(new StreamException("stream is resyncing", "ERESYNC"));
+        _syncGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (_syncTimeoutMs > 0)
         {
             _syncCts = new CancellationTokenSource();
@@ -421,20 +458,27 @@ public sealed class MessageStream : IDisposable
         expectedLength = _expectedLength,
         enableCRC = _enableCRC,
         protocolMode = _protocolMode,
+        closed = _closed,
     };
 
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        _closed = true;
         _syncCts?.Cancel();
+        _syncCts = null;
+        _protocolMode = false;
         _syncGate.TrySetResult();  // 唤醒门控中的发送方，使其以 ECLOSED 失败
         _cts.Cancel();
-        try { _stream.Dispose(); } catch { /* ignore */ }
         ClearBuffer();
+        _expectedLength = null;
+        NotifyClose();
+        try { _stream.Dispose(); } catch { /* ignore */ }
         Message = null;
         Error = null;
         SyncComplete = null;
+        Close = null;
         Console.WriteLine("[MessageStream] Destroyed");
     }
 

@@ -77,6 +77,9 @@ public class RpcProtocol implements Closeable {
     /** 默认 RPC 超时（毫秒），对齐 JS 修复版 15s；0 表示关闭。 */
     private volatile long defaultTimeoutMs = 15000;
     private volatile boolean closed = false;
+    /** 底层 MessageStream 是否已关闭（关闭事件到达后置位，阻止后续发送）。 */
+    private volatile boolean streamClosed = false;
+    private volatile boolean unauthEventWarned = false;
 
     // ---- v1.1: 心跳与 HELLO 握手（对齐 PROTOCOL.md §8.1/§8.2） ----
     private final long heartbeatIntervalMs;
@@ -135,6 +138,8 @@ public class RpcProtocol implements Closeable {
             handleStreamError(err);
             emitError(err);
         });
+        messageStream.addCloseListener(this::handleStreamClose);
+        this.streamClosed = messageStream.isClosed();
         // 先挂好监听器再启动读循环，避免早到消息在注册前被分发的竞态
         messageStream.start();
         if (heartbeatIntervalMs > 0) {
@@ -171,7 +176,7 @@ public class RpcProtocol implements Closeable {
 
     /** 心跳节拍：静默超过 timeout 则以 EHEARTBEAT 结算全部 pending 并断链；否则按间隔发 PING。 */
     private void heartbeatTick() {
-        if (closed || heartbeatDisabledReason != null) return;
+        if (closed || streamClosed || heartbeatDisabledReason != null) return;
         long silent = System.currentTimeMillis() - lastReceivedMs;
         if (heartbeatTimeoutMs > 0 && silent >= heartbeatTimeoutMs) {
             RpcException err = new RpcException("heartbeat timeout: no data for " + silent + "ms", "EHEARTBEAT");
@@ -182,7 +187,7 @@ public class RpcProtocol implements Closeable {
         }
         if (silent >= heartbeatIntervalMs) {
             try { sendRaw(TYPE_PING, CONTENT_TEXT, UUID.randomUUID().toString(), ""); }
-            catch (IOException ignored) { }
+            catch (Exception ignored) { }
         }
     }
 
@@ -225,6 +230,39 @@ public class RpcProtocol implements Closeable {
             CompletableFuture<Object> pending = pendingRequests.remove(id);
             if (pending != null) pending.completeExceptionally(new RpcException("Request failed: " + message, code));
         }
+    }
+
+    /** 底层流关闭：以 ECLOSED 结算全部在途请求并停掉心跳（对齐 JS RpcProtocol._onClose）。 */
+    private void handleStreamClose() {
+        if (closed) return;
+        streamClosed = true;
+        rejectAll(new RpcException("stream error: stream closed", "ECLOSED"));
+        ScheduledFuture<?> task = heartbeatTask;
+        if (task != null) task.cancel(false);
+        heartbeatTask = null;
+    }
+
+    /** 提取远端错误文案（对齐 JS describeRemoteError）：null→未知错误、字符串原样、message 优先、对象转 JSON、兜底 String。 */
+    public static String describeRemoteError(Object err) {
+        if (err == null) return "未知错误";
+        if (err instanceof String) return (String) err;
+        if (err instanceof Throwable) {
+            String message = ((Throwable) err).getMessage();
+            if (message != null && !message.isEmpty()) return message;
+            String simpleName = err.getClass().getSimpleName();
+            return simpleName.isEmpty() ? "未知错误" : simpleName;
+        }
+        if (err instanceof Map || err instanceof List) {
+            if (err instanceof Map) {
+                Object message = ((Map<?, ?>) err).get("message");
+                if (message instanceof String && !((String) message).isEmpty()) return (String) message;
+            }
+            try {
+                String encoded = Json.stringify(err);
+                if (encoded != null && !encoded.isEmpty() && !"{}".equals(encoded)) return encoded;
+            } catch (Exception ignored) { }
+        }
+        return String.valueOf(err);
     }
 
     // ========== 序列化 ==========
@@ -318,6 +356,7 @@ public class RpcProtocol implements Closeable {
     // ========== 接收处理 ==========
 
     private void handleMessage(byte[] buffer) {
+        if (closed) return;
         try {
             Message msg = deserialize(buffer);
             if (msg.type < 0 || msg.type > 6) throw new IOException("Invalid message type: " + msg.type);
@@ -330,7 +369,13 @@ public class RpcProtocol implements Closeable {
             } else if (msg.type == TYPE_RESPONSE) {
                 handleResponse(msg.id, msg.content);
             } else if (msg.type == TYPE_EVENT) {
-                if (requiredToken != null && !authenticated) return;   // 未鉴权事件直接丢弃
+                if (requiredToken != null && !authenticated) {
+                    if (!unauthEventWarned) {
+                        unauthEventWarned = true;
+                        System.err.println("[RpcProtocol] 收到未握手对端的事件，已丢弃（子进程需先 HELLO 握手）");
+                    }
+                    return;   // 未鉴权事件直接丢弃
+                }
                 emitEvent(msg.contentType, msg.content);
             } else if (msg.type == TYPE_PING) {
                 sendPong(msg.id);
@@ -410,7 +455,7 @@ public class RpcProtocol implements Closeable {
             sendResponse(id, result, contentType);
         } catch (Exception err) {
             Map<String, Object> error = new LinkedHashMap<>();
-            error.put("error", err.getMessage() != null ? err.getMessage() : err.toString());
+            error.put("error", describeRemoteError(err));
             sendResponse(id, error, CONTENT_JSON);
         }
     }
@@ -438,7 +483,7 @@ public class RpcProtocol implements Closeable {
 
     private void sendPong(String id) {
         try { sendRaw(TYPE_PONG, CONTENT_TEXT, id, ""); }
-        catch (IOException err) { System.err.println("Failed to send pong: " + err.getMessage()); }
+        catch (Exception err) { System.err.println("Failed to send pong: " + err.getMessage()); }
     }
 
     /** 未鉴权 REQUEST：回 Unauthorized 错误响应后断链（对齐 PROTOCOL.md §8.2）。 */
@@ -477,7 +522,7 @@ public class RpcProtocol implements Closeable {
             ack.put("error", "Invalid hello payload");
         }
         try { sendRaw(TYPE_HELLO_ACK, CONTENT_JSON, id, ack); }
-        catch (IOException err) { System.err.println("Failed to send hello ack: " + err.getMessage()); }
+        catch (Exception err) { System.err.println("Failed to send hello ack: " + err.getMessage()); }
         if (!ok) close();   // 握手失败后服务端断链
     }
 
@@ -532,6 +577,7 @@ public class RpcProtocol implements Closeable {
     }
 
     public CompletableFuture<Object> hello(long timeoutMs) {
+        if (closed || streamClosed) return failedFuture(closedError());
         String id = UUID.randomUUID().toString();
         CompletableFuture<Object> future = new CompletableFuture<>();
         pendingRequests.put(id, future);
@@ -543,17 +589,39 @@ public class RpcProtocol implements Closeable {
         if (authToken != null) payload.put("token", authToken);
         try {
             sendRaw(TYPE_HELLO, CONTENT_JSON, id, payload);
-        } catch (IOException err) {
+        } catch (Exception err) {
             pendingRequests.remove(id);
-            future.completeExceptionally(err);
+            future.completeExceptionally(wrapSendError(err));
         }
         return future;
     }
 
     // ========== 发送 ==========
 
+    private static <T> CompletableFuture<T> failedFuture(RpcException err) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        future.completeExceptionally(err);
+        return future;
+    }
+
+    /** 协议已销毁或底层流已关闭时的 ECLOSED 错误。 */
+    private RpcException closedError() {
+        return closed ? new RpcException("RPC Protocol destroyed", "ECLOSED")
+                : new RpcException("stream closed", "ECLOSED");
+    }
+
+    /** 发送失败包装：流异常沿用其 code，否则 ESEND（对齐 JS _sendAndTrack / Python / C#）。 */
+    private RpcException wrapSendError(Exception err) {
+        if (err instanceof RpcException) return (RpcException) err;
+        String code = err instanceof MessageStream.StreamException
+                ? ((MessageStream.StreamException) err).getCode() : null;
+        return new RpcException("send failed: " + describeRemoteError(err), code != null ? code : "ESEND");
+    }
+
     public void sendRaw(int type, int contentType, String id, Object data) throws IOException {
-        if (messageStream == null) throw new IOException("messageStream is not initialized");
+        if (closed) throw new RpcException("RPC Protocol destroyed", "ECLOSED");
+        if (streamClosed) throw new RpcException("stream closed", "ECLOSED");
+        if (messageStream == null) throw new RpcException("messageStream is not initialized", "ECLOSED");
         messageStream.send(serialize(type, contentType, id, data));
     }
 
@@ -568,10 +636,12 @@ public class RpcProtocol implements Closeable {
 
     /** 带显式超时（毫秒）的请求；0 关闭超时。超时以 RpcException(code="ETIMEDOUT") 完成，对齐 JS 修复版。 */
     public CompletableFuture<Object> sendRequest(String method, Object params, String to, long timeoutMs) {
+        if (closed || streamClosed) return failedFuture(closedError());
         return ensureAuth().thenCompose(ignored -> doSendRequest(method, params, to, timeoutMs));
     }
 
     private CompletableFuture<Object> doSendRequest(String method, Object params, String to, long timeoutMs) {
+        if (closed || streamClosed) return failedFuture(closedError());
         String id = UUID.randomUUID().toString();
         CompletableFuture<Object> future = new CompletableFuture<>();
         pendingRequests.put(id, future);
@@ -582,9 +652,9 @@ public class RpcProtocol implements Closeable {
         if (to != null) body.put("to", to);
         try {
             sendRaw(TYPE_REQUEST, CONTENT_JSON, id, body);
-        } catch (IOException err) {
+        } catch (Exception err) {
             pendingRequests.remove(id);
-            future.completeExceptionally(err);
+            future.completeExceptionally(wrapSendError(err));
         }
         return future;
     }
@@ -596,10 +666,12 @@ public class RpcProtocol implements Closeable {
 
     /** 带显式超时（毫秒）的二进制请求；0 关闭超时。 */
     public CompletableFuture<Object> sendRequestBinaryWithTimeout(long timeoutMs, String method, byte[] data, Object... args) {
+        if (closed || streamClosed) return failedFuture(closedError());
         return ensureAuth().thenCompose(ignored -> doSendRequestBinary(timeoutMs, method, data, args));
     }
 
     private CompletableFuture<Object> doSendRequestBinary(long timeoutMs, String method, byte[] data, Object... args) {
+        if (closed || streamClosed) return failedFuture(closedError());
         String id = UUID.randomUUID().toString();
         CompletableFuture<Object> future = new CompletableFuture<>();
         pendingRequests.put(id, future);
@@ -607,9 +679,9 @@ public class RpcProtocol implements Closeable {
         byte[] binaryRequest = encodeBinaryRequest(method, Arrays.asList(args), data);
         try {
             sendRaw(TYPE_REQUEST, CONTENT_BINARY, id, binaryRequest);
-        } catch (IOException err) {
+        } catch (Exception err) {
             pendingRequests.remove(id);
-            future.completeExceptionally(err);
+            future.completeExceptionally(wrapSendError(err));
         }
         return future;
     }
@@ -629,7 +701,7 @@ public class RpcProtocol implements Closeable {
     public void sendResponse(String id, Object response, int contentType) {
         try {
             sendRaw(TYPE_RESPONSE, contentType, id, response);
-        } catch (IOException err) {
+        } catch (Exception err) {
             System.err.println("Failed to send response: " + err.getMessage());
         }
     }
@@ -638,17 +710,17 @@ public class RpcProtocol implements Closeable {
 
     public void sendText(String text) {
         try { sendRaw(TYPE_EVENT, CONTENT_TEXT, UUID.randomUUID().toString(), text); }
-        catch (IOException err) { System.err.println("Failed to send text event: " + err.getMessage()); }
+        catch (Exception err) { System.err.println("Failed to send text event: " + err.getMessage()); }
     }
 
     public void sendBinary(byte[] data) {
         try { sendRaw(TYPE_EVENT, CONTENT_BINARY, UUID.randomUUID().toString(), data); }
-        catch (IOException err) { System.err.println("Failed to send binary event: " + err.getMessage()); }
+        catch (Exception err) { System.err.println("Failed to send binary event: " + err.getMessage()); }
     }
 
     public void sendJson(Object data) {
         try { sendRaw(TYPE_EVENT, CONTENT_JSON, UUID.randomUUID().toString(), data); }
-        catch (IOException err) { System.err.println("Failed to send json event: " + err.getMessage()); }
+        catch (Exception err) { System.err.println("Failed to send json event: " + err.getMessage()); }
     }
 
     public void registerMethod(String name, Handler handler) {
@@ -659,15 +731,13 @@ public class RpcProtocol implements Closeable {
     public void close() {
         if (closed) return;
         closed = true;
-        if (heartbeatTask != null) heartbeatTask.cancel(false);
-        for (String id : new ArrayList<>(pendingRequests.keySet())) {
-            CompletableFuture<Object> pending = pendingRequests.remove(id);
-            if (pending != null) pending.completeExceptionally(new RpcException("RPC Protocol destroyed"));
-        }
-        if (messageStream != null) {
-            messageStream.close();
-            messageStream = null;
-        }
+        ScheduledFuture<?> task = heartbeatTask;
+        if (task != null) task.cancel(false);
+        heartbeatTask = null;
+        rejectAll(new RpcException("RPC Protocol destroyed", "ECLOSED"));
+        MessageStream ms = messageStream;
+        messageStream = null;
+        if (ms != null) ms.close();
         handlers.clear();
         synchronized (eventListeners) { eventListeners.clear(); }
         synchronized (errorListeners) { errorListeners.clear(); }

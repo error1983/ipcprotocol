@@ -5,6 +5,18 @@
 
 ## 未发布
 
+**修复：连接关闭与错误语义对齐（八语言 + 浏览器包）**
+
+以 `MessageStream.js` / `RpcProtocol.js` / `nativeService.js` 为准，同步根目录 Node 实现、浏览器包与 Python / C# / Java / Go / Rust / C++ / C：
+
+- `MessageStream`：读循环遇对端断开或读错误统一走幂等的关闭收口（置关闭态、唤醒重同步门控、清空缓冲、向 RPC 层广播一次 `close`、上报 `ECLOSED`）；`destroy()` / `close()` 幂等，关闭后 `reset()` 与发送路径不再写出帧；
+- `RpcProtocol`：新增流关闭态，收到 `close` 后以 `stream error: stream closed`（`ECLOSED`）结算全部 pending 并退出心跳；请求 / 事件发送入口拒绝已销毁或流已关闭的调用；发送失败统一包装为 `send failed`（关闭态 `ECLOSED`，否则 `ESEND`）；`destroy()` / `close()` 以 `RPC Protocol destroyed`（`ECLOSED`）结算 pending；
+- 请求处理器的异常描述统一兜底（空消息、非 Error 对象不再产出 `{}` 或空串，各语言对应「未知错误」）；未握手对端发来的 `EVENT` 仅告警一次；
+- `nativeService.js`：同步优雅停止与重启修复——优先经 `__shutdown` RPC 让子进程自行退出，未注册该方法或链路已不可用则立即转强杀；新增 `stopAndWait()`、串行 `restart()`、`getProcessStatus()` 的 `gracefulShutdown` / `stopPath` 字段，`waitForReady()` 在启动失败时直接抛错；
+- 浏览器包 `mini-stream.js` / `mini-rpc.js` 同步上述关闭与错误语义，接口一致性比对 29 个观察点保持全部一致；
+- Python / C# / Java / Go / Rust / C++ / C 的 `Supervisor` 只负责进程存活与退避重启、无 RPC 通道，本次不改动；`src/orig/` 为历史归档，保留不动；
+- 回归：Node 13 + 12 + 21 + 22、浏览器 29 + 13、Python 27 + 8、C# 25 + AOT 冒烟 + 8、Java 32 + 8、Go `test` / `vet`、Rust 18、C++ 36、C 34 全部通过。
+
 **浏览器 / WebSocket 互通（新增）**
 
 - 新增 `examples/ws-relay-gateway.js`：零依赖 WebSocket 中继网关（最小 RFC6455 实现），

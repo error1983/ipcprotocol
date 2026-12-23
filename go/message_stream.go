@@ -43,6 +43,7 @@ type MessageStream struct {
 	OnMessage      func(data []byte)
 	OnError        func(err error)
 	OnSyncComplete func()
+	OnClose        func()
 
 	sendMu         sync.Mutex
 	startOnce      sync.Once
@@ -53,6 +54,7 @@ type MessageStream struct {
 	protocolMode   bool
 	syncGeneration int // 重同步计时世代号，退出协议模式时递增作废旧计时
 	closed         bool
+	closeNotified  bool
 }
 
 // NewMessageStream 创建消息流（默认启用 CRC）。不会自动开始读取，
@@ -72,10 +74,19 @@ func NewMessageStream(r io.Reader, w io.Writer) *MessageStream {
 
 // Start 启动读循环（幂等）。
 func (ms *MessageStream) Start() {
-	ms.startOnce.Do(func() { go ms.readLoop() })
+	ms.startOnce.Do(func() {
+		ms.stateMu.Lock()
+		closed := ms.closed
+		ms.stateMu.Unlock()
+		if closed {
+			return
+		}
+		go ms.readLoop()
+	})
 }
 
 // Close 关闭消息流；若底层连接实现 io.Closer 则一并关闭。
+// 幂等：置关闭态、唤醒重同步门控并广播一次 close（对齐 JS destroy / Java close）。
 func (ms *MessageStream) Close() {
 	ms.stateMu.Lock()
 	if ms.closed {
@@ -83,14 +94,50 @@ func (ms *MessageStream) Close() {
 		return
 	}
 	ms.closed = true
+	ms.protocolMode = false
 	ms.syncGeneration++
 	ms.syncCond.Broadcast() // 唤醒门控中的发送方，使其以关闭失败
 	ms.stateMu.Unlock()
+	ms.notifyClose()
 	if c, ok := ms.w.(io.Closer); ok {
 		_ = c.Close()
 	} else if c, ok := ms.r.(io.Closer); ok {
 		_ = c.Close()
 	}
+}
+
+// notifyClose 广播一次 close 事件，保证上层能结算在途请求（幂等）。
+func (ms *MessageStream) notifyClose() {
+	ms.stateMu.Lock()
+	if ms.closeNotified {
+		ms.stateMu.Unlock()
+		return
+	}
+	ms.closeNotified = true
+	cb := ms.OnClose
+	ms.stateMu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// failClosed 读循环结束/对端关闭时的统一收口（对齐 JS _failClosed）。
+// 幂等：置关闭态、唤醒重同步门控、清空缓冲、广播 close 一次并上报 ECLOSED。
+func (ms *MessageStream) failClosed(reason string) {
+	ms.stateMu.Lock()
+	if ms.closed {
+		ms.stateMu.Unlock()
+		return
+	}
+	ms.closed = true
+	ms.protocolMode = false
+	ms.syncGeneration++
+	ms.buf = nil
+	ms.expectedLen = -1
+	ms.syncCond.Broadcast() // 唤醒门控中的发送方，使其以 ECLOSED 失败
+	ms.stateMu.Unlock()
+	ms.notifyClose()
+	ms.emitError(&StreamError{Message: reason, Code: "ECLOSED"})
 }
 
 func (ms *MessageStream) isClosed() bool {
@@ -118,7 +165,7 @@ func (ms *MessageStream) Send(data []byte) error {
 	closed := ms.closed
 	ms.stateMu.Unlock()
 	if closed {
-		return errors.New("stream closed")
+		return &StreamError{Message: "Stream is not connected", Code: "ECLOSED"}
 	}
 	return ms.sendFrame(data)
 }
@@ -140,6 +187,9 @@ func (ms *MessageStream) sendFrame(data []byte) error {
 	}
 	ms.sendMu.Lock()
 	defer ms.sendMu.Unlock()
+	if ms.isClosed() {
+		return &StreamError{Message: "Stream is not connected", Code: "ECLOSED"}
+	}
 	_, err := ms.w.Write(frame)
 	return err
 }
@@ -157,11 +207,20 @@ func (ms *MessageStream) SendProtocolMessage(data []byte) error {
 	copy(frame[8:], data)
 	ms.sendMu.Lock()
 	defer ms.sendMu.Unlock()
+	if ms.isClosed() {
+		return &StreamError{Message: "Stream is not connected", Code: "ECLOSED"}
+	}
 	_, err := ms.w.Write(frame)
 	return err
 }
 
 func (ms *MessageStream) readLoop() {
+	defer func() {
+		ms.stateMu.Lock()
+		ms.buf = nil
+		ms.expectedLen = -1
+		ms.stateMu.Unlock()
+	}()
 	tmp := make([]byte, 65536)
 	for {
 		n, err := ms.r.Read(tmp)
@@ -171,11 +230,10 @@ func (ms *MessageStream) readLoop() {
 		}
 		if err != nil {
 			if !ms.isClosed() {
-				if errors.Is(err, io.EOF) {
-					ms.emitError(&StreamError{Message: "Connection closed", Code: "ECLOSED"})
-				} else {
+				if !errors.Is(err, io.EOF) {
 					ms.emitError(&StreamError{Message: err.Error(), Code: "ESOCKET"})
 				}
+				ms.failClosed("Connection closed")
 			}
 			return
 		}
@@ -183,9 +241,13 @@ func (ms *MessageStream) readLoop() {
 }
 
 func (ms *MessageStream) reset() {
+	ms.stateMu.Lock()
+	if ms.closed {
+		ms.stateMu.Unlock()
+		return
+	}
 	ms.buf = nil
 	ms.expectedLen = -1
-	ms.stateMu.Lock()
 	ms.protocolMode = true
 	ms.syncGeneration++
 	gen := ms.syncGeneration

@@ -21,6 +21,23 @@ export class RpcError extends Error {
     }
 }
 
+// handler 抛出的非 Error 对象直接 String() 会变成 [object Object]，
+// 对端只能看到一句没有信息含量的话；有 message 用 message，有 JSON 形状就交 JSON。
+function describeRemoteError(err) {
+    if (err == null) return '未知错误';
+    if (typeof err === 'string') return err;
+    if (typeof err?.message === 'string' && err.message) return err.message;
+    if (typeof err === 'object') {
+        try {
+            const json = JSON.stringify(err);
+            if (json && json !== '{}') return json;
+        } catch {
+            // 循环引用等序列化不了的情形：落到下面的 String
+        }
+    }
+    return String(err);
+}
+
 export class RpcProtocol extends EventEmitter {
     /**
      * 在 MessageStream 之上提供 RPC 语义：请求/响应、事件、心跳、HELLO 鉴权与能力协商。
@@ -63,6 +80,7 @@ export class RpcProtocol extends EventEmitter {
         this.handlers = {};
         this.pendingRequests = new Map();
         this._destroyed = false;
+        this._streamClosed = false;
 
         // v1.1：心跳与可选 HELLO 握手（PROTOCOL.md §8.1/§8.2）
         this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 5000;
@@ -101,6 +119,7 @@ export class RpcProtocol extends EventEmitter {
         this._onSync = () => this.emit('syncComplete');   // 信息类事件，无监听器不报错
         this._onClose = () => {
             // 流被显式销毁或对端关闭：结算所有在途请求，并停掉心跳，避免残留计时器
+            this._streamClosed = true;
             this.handleStreamError(new RpcError('stream closed', { code: 'ECLOSED' }));
             if (this._heartbeatTimer) { clearInterval(this._heartbeatTimer); this._heartbeatTimer = null; }
         };
@@ -226,7 +245,7 @@ export class RpcProtocol extends EventEmitter {
             }
             await this.sendResponse(id, responseData, contentType);
         } catch (err) {
-            await this.sendResponse(id, { error: err?.message || String(err) }, RpcProtocol.CONTENT_TYPES.JSON).catch(() => { });
+            await this.sendResponse(id, { error: describeRemoteError(err) }, RpcProtocol.CONTENT_TYPES.JSON).catch(() => { });
         }
     }
 
@@ -271,7 +290,16 @@ export class RpcProtocol extends EventEmitter {
         } else if (type === RpcProtocol.TYPES.RESPONSE) {
             this.handleResponse(id, content);
         } else if (type === RpcProtocol.TYPES.EVENT) {
-            if (this.requiredTokens.size > 0 && !this._authenticated) return;   // 未鉴权事件丢弃
+            if (this.requiredTokens.size > 0 && !this._authenticated) {
+                // 未鉴权事件丢弃。只丢不响是个排查黑洞：子进程若没握手（Python 侧一度只在首次
+                // 发业务请求时才惰性 HELLO，而它全程只应答请求、从不主动发），事件会整条静默消失，
+                // 上层只能看到「一条也没收到」。每个会话提示一次，不刷日志。
+                if (!this._unauthEventWarned) {
+                    this._unauthEventWarned = true;
+                    console.warn("[RpcProtocol] 收到未握手对端的事件，已丢弃（子进程需先 HELLO 握手）");
+                }
+                return;
+            }
             this.emit('event', { contentType, content });
         } else if (type === RpcProtocol.TYPES.PING) {
             this.sendRaw(RpcProtocol.TYPES.PONG, RpcProtocol.CONTENT_TYPES.TEXT, id, '').catch(() => { });
@@ -349,7 +377,7 @@ export class RpcProtocol extends EventEmitter {
     }
 
     handleHelloAck(id, content) {
-        const pending = this.pendingRequests.get(id);
+        const pending = this.pendingRequests?.get(id);
         if (!pending) return;
         this.pendingRequests.delete(id);
         if (pending.timer) clearTimeout(pending.timer);
@@ -377,7 +405,7 @@ export class RpcProtocol extends EventEmitter {
     }
 
     handleResponse(id, response) {
-        const pending = this.pendingRequests.get(id);
+        const pending = this.pendingRequests?.get(id);
         if (!pending) return;
         this.pendingRequests.delete(id);
         if (pending.timer) clearTimeout(pending.timer);
@@ -407,6 +435,8 @@ export class RpcProtocol extends EventEmitter {
 
     // ========== 发送 ==========
     sendRaw(type, contentType, id, data) {
+        if (this._destroyed) return Promise.reject(new RpcError('RPC Protocol destroyed', { code: 'ECLOSED' }));
+        if (this._streamClosed) return Promise.reject(new RpcError('stream closed', { code: 'ECLOSED' }));
         if (!this.messageStream) return Promise.reject(new RpcError('messageStream is not initialized', { code: 'ECLOSED' }));
         const message = RpcProtocol.serialize(type, contentType, id, data);
         return this.messageStream.send(message);
@@ -414,6 +444,14 @@ export class RpcProtocol extends EventEmitter {
 
     _track(id, timeoutMs, method) {
         return new Promise((resolve, reject) => {
+            if (this._destroyed || !this.pendingRequests) {
+                reject(new RpcError('RPC Protocol destroyed', { code: 'ECLOSED' }));
+                return;
+            }
+            if (this._streamClosed) {
+                reject(new RpcError('stream closed', { code: 'ECLOSED' }));
+                return;
+            }
             const pending = {
                 resolve: (v) => { if (pending.timer) clearTimeout(pending.timer); resolve(v); },
                 reject: (e) => { if (pending.timer) clearTimeout(pending.timer); reject(e); },
@@ -432,6 +470,12 @@ export class RpcProtocol extends EventEmitter {
     }
 
     _sendAndTrack(id, type, contentType, data, timeoutMs, method) {
+        if (this._destroyed || !this.pendingRequests) {
+            return Promise.reject(new RpcError('RPC Protocol destroyed', { code: 'ECLOSED' }));
+        }
+        if (this._streamClosed) {
+            return Promise.reject(new RpcError('stream closed', { code: 'ECLOSED' }));
+        }
         const p = this._track(id, timeoutMs, method);
         Promise.resolve(this.sendRaw(type, contentType, id, data)).catch(err => {
             const pending = this.pendingRequests?.get(id);

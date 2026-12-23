@@ -72,4 +72,4 @@
 ## 五、尚未覆盖（需要你在目标平台验证）
 
 - Windows 命名管道：本地无 Windows 环境，Linux UDS 上验证通过；命名管道是字节流，语义一致，但 `setNoDelay` 之类调用已用可选链兼容。
-- Python / C# 实现：尚未编写，按 `PROTOCOL.md` + 本文第四节约定实现即可。
+- Python / C# / Java / Go / Rust / C++ / C 均已按 `PROTOCOL.md` 与本文第四节约定实现并纳入回归；后移植语言同样遵循该约定。

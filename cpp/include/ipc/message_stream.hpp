@@ -70,6 +70,7 @@ public:
     std::function<void(const std::vector<uint8_t>&)> onMessage;
     std::function<void(const StreamError&)> onError;
     std::function<void()> onSyncComplete;
+    std::function<void()> onClose;
 
     // syncTimeoutMs：重同步握手超时（PROTOCOL.md §4.5），<=0 关闭。
     MessageStream(std::shared_ptr<ByteStream> io, bool enableCRC = true,
@@ -84,18 +85,23 @@ public:
 
     // 启动读循环（幂等）。必须先设置回调。
     void start() {
+        if (closed_.load()) return;
         bool expected = false;
         if (!started_.compare_exchange_strong(expected, true)) return;
         readThread_ = std::thread([this] { readLoop(); });
     }
 
+    // 关闭消息流（幂等）：置关闭态、唤醒重同步门控并广播一次 close。
     void close() {
-        closed_.store(true);
+        bool expected = false;
+        if (!closed_.compare_exchange_strong(expected, true)) return;
+        protocolMode_.store(false);
         syncGeneration_.fetch_add(1);
         {
             std::lock_guard<std::mutex> lock(gateMu_);
         }
         gateCv_.notify_all(); // 唤醒门控中的发送方，使其以关闭失败
+        notifyClose();
         io_->close();
     }
 
@@ -127,6 +133,7 @@ public:
         writeLe32(frame.data() + 4, static_cast<uint32_t>(data.size()));
         std::memcpy(frame.data() + 8, data.data(), data.size());
         std::lock_guard<std::mutex> lock(sendMu_);
+        if (closed_.load()) return false;
         return io_->write(frame.data(), frame.size());
     }
 
@@ -138,6 +145,7 @@ private:
     std::mutex sendMu_;
     std::atomic<bool> started_{false};
     std::atomic<bool> closed_{false};
+    std::atomic<bool> closeNotified_{false};
     std::thread readThread_;
 
     // 重同步门控与计时状态（跨线程）
@@ -155,6 +163,29 @@ private:
         if (onError) onError(StreamError{msg, code});
     }
 
+    // 广播一次 close 事件，保证上层能结算在途请求（幂等）。
+    void notifyClose() {
+        if (closeNotified_.exchange(true)) return;
+        if (onClose) onClose();
+    }
+
+    // 读循环结束/对端关闭时的统一收口（对齐 JS _failClosed）。
+    // 幂等：置关闭态、唤醒重同步门控、清空缓冲、广播 close 一次并上报 ECLOSED。
+    void failClosed(const std::string& reason) {
+        bool expected = false;
+        if (!closed_.compare_exchange_strong(expected, true)) return;
+        protocolMode_.store(false);
+        syncGeneration_.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(gateMu_);
+        }
+        gateCv_.notify_all(); // 唤醒门控中的发送方，使其以 ECLOSED 失败
+        clearBuf();
+        expectedLen_ = -1;
+        notifyClose();
+        emitError(reason, "ECLOSED");
+    }
+
     // 直接写帧，不受重同步门控（错误包旁路用）。
     bool sendFrame(const uint8_t* data, size_t len) {
         size_t headerSize = enableCRC_ ? 8 : 4;
@@ -164,6 +195,7 @@ private:
         std::memcpy(frame.data() + headerSize, data, len);
         if (enableCRC_) writeLe32(frame.data() + headerSize + len, crc32(data, len));
         std::lock_guard<std::mutex> lock(sendMu_);
+        if (closed_.load()) return false;
         return io_->write(frame.data(), frame.size());
     }
 
@@ -195,6 +227,7 @@ private:
     }
 
     void reset() {
+        if (closed_.load()) return;
         clearBuf();
         expectedLen_ = -1;
         protocolMode_.store(true);
@@ -235,18 +268,25 @@ private:
     void readLoop() {
         std::vector<uint8_t> tmp(65536);
         for (;;) {
+            if (closed_.load()) {
+                clearBuf();
+                expectedLen_ = -1;
+                return;
+            }
             int n = io_->read(tmp.data(), static_cast<int>(tmp.size()));
             if (n > 0) {
                 buf_.insert(buf_.end(), tmp.begin(), tmp.begin() + n);
                 processBuffer();
+                continue;
             }
-            if (n <= 0) {
-                if (!closed_.load()) {
-                    if (n == 0) emitError("stream ended", "ECLOSED");
-                    else emitError("stream read error", "ESOCKET");
-                }
-                return;
+            if (!closed_.load()) {
+                if (n < 0) emitError("stream read error", "ESOCKET");
+                failClosed("Connection closed");
+            } else {
+                clearBuf();
+                expectedLen_ = -1;
             }
+            return;
         }
     }
 

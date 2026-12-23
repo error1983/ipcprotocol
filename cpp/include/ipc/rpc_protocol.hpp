@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -80,14 +81,16 @@ public:
         // v1.1.3：区分服务端校验位与客户端握手完成，否则客户端会把自己当作已鉴权而跳过 HELLO
         state_->authenticated.store(state_->requiredToken.empty() && authToken_.empty());
         state_->lastReceived.store(nowMs());
+        state_->streamClosed.store(ms_->isClosed());
         auto state = state_;
         auto msCopy = ms_;
         ms_->onMessage = [state, msCopy](const std::vector<uint8_t>& data) { handleMessage(data, state, msCopy); };
         ms_->onError = [state](const StreamError& e) {
-            rejectAll(state, "Request failed: " + e.message, e.code);
+            rejectAll(state, "Request failed: " + e.message, e.code.empty() ? std::string("ESTREAM") : e.code);
             std::lock_guard<std::mutex> lock(state->mu);
             if (state->onError) state->onError(e);
         };
+        ms_->onClose = [state] { handleStreamClose(state); };
         ms_->start();
         if (heartbeatIntervalMs > 0) {
             std::thread([state, msCopy, heartbeatIntervalMs, heartbeatTimeoutMs] {
@@ -121,7 +124,9 @@ public:
     // timeoutMs：-1 用默认超时，0 关闭超时；超时抛 RpcException(code="ETIMEDOUT")，对齐 JS 修复版。
     Json sendRequest(const std::string& method, Json params = Json::null(), const std::string& to = "",
                      int64_t timeoutMs = -1) {
+        throwIfClosed();
         ensureAuth();
+        throwIfClosed();
         std::string id = newUUID();
         auto pending = std::make_shared<Pending>();
         {
@@ -136,7 +141,7 @@ public:
         if (!ms_->send(buildMessage(TYPE_REQUEST, CONTENT_JSON, id,
                                     reinterpret_cast<const uint8_t*>(body.data()), body.size()))) {
             removePending(id);
-            throw RpcException("send failed");
+            throwSendFailed();
         }
         return waitResult(id, pending, method, timeoutMs);
     }
@@ -144,7 +149,9 @@ public:
     // 二进制请求：handler 实参为 [Bytes(data), ...args]；timeoutMs 语义同 sendRequest。
     Json sendRequestBinary(const std::string& method, const std::vector<uint8_t>& data,
                            const std::vector<Json>& args = {}, int64_t timeoutMs = -1) {
+        throwIfClosed();
         ensureAuth();
+        throwIfClosed();
         std::string id = newUUID();
         auto pending = std::make_shared<Pending>();
         {
@@ -154,32 +161,35 @@ public:
         std::vector<uint8_t> body = encodeBinaryRequest(method, data, args);
         if (!ms_->send(buildMessage(TYPE_REQUEST, CONTENT_BINARY, id, body.data(), body.size()))) {
             removePending(id);
-            throw RpcException("send failed");
+            throwSendFailed();
         }
         return waitResult(id, pending, method, timeoutMs);
     }
 
     // 单向事件
     bool sendText(const std::string& text) {
+        if (state_->closed.load() || state_->streamClosed.load()) return false;
         return ms_->send(buildMessage(TYPE_EVENT, CONTENT_TEXT, newUUID(),
                                       reinterpret_cast<const uint8_t*>(text.data()), text.size()));
     }
 
     bool sendJson(const Json& value) {
+        if (state_->closed.load() || state_->streamClosed.load()) return false;
         std::string body = value.dump();
         return ms_->send(buildMessage(TYPE_EVENT, CONTENT_JSON, newUUID(),
                                       reinterpret_cast<const uint8_t*>(body.data()), body.size()));
     }
 
     bool sendBinary(const std::vector<uint8_t>& data) {
+        if (state_->closed.load() || state_->streamClosed.load()) return false;
         return ms_->send(buildMessage(TYPE_EVENT, CONTENT_BINARY, newUUID(), data.data(), data.size()));
     }
 
-    // 销毁：拒绝所有 pending 并关闭流。
+    // 销毁：拒绝所有 pending（ECLOSED）并关闭流。
     void close() {
         bool expected = false;
         if (!state_->closed.compare_exchange_strong(expected, true)) return;
-        rejectAll(state_, "RPC Protocol destroyed");
+        rejectAll(state_, "RPC Protocol destroyed", "ECLOSED");
         ms_->close();
     }
 
@@ -202,6 +212,7 @@ public:
 
     // 发起 HELLO 握手；ACK error → EAUTH，版本不符 → EVERSION。timeoutMs 语义同 sendRequest。
     Json hello(int64_t timeoutMs = -1) {
+        throwIfClosed();
         std::string id = newUUID();
         auto pending = std::make_shared<Pending>();
         {
@@ -216,7 +227,7 @@ public:
         if (!ms_->send(buildMessage(TYPE_HELLO, CONTENT_JSON, id,
                                     reinterpret_cast<const uint8_t*>(body.data()), body.size()))) {
             removePending(id);
-            throw RpcException("send failed");
+            throwSendFailed();
         }
         return waitResult(id, pending, "hello", timeoutMs);
     }
@@ -270,6 +281,7 @@ private:
         std::function<void(const StreamError&)> onError;
         // ---- v1.1: 心跳与 HELLO 握手（PROTOCOL.md §8.1/§8.2） ----
         std::atomic<bool> closed{false};
+        std::atomic<bool> streamClosed{false};
         std::atomic<bool> authenticated{true};
         std::atomic<int64_t> lastReceived{0};
         std::string requiredToken;
@@ -281,6 +293,7 @@ private:
         std::atomic<bool> heartbeatDisabled{false};
         std::string heartbeatReason;
         std::atomic<int> unauthorizedHits{0};
+        std::atomic<bool> unauthEventWarned{false};
         // ---- v1.1.3: 首个业务请求前自动握手（P2） ----
         std::atomic<bool> authSent{false};
         std::mutex authMu;
@@ -294,6 +307,28 @@ private:
     void removePending(const std::string& id) {
         std::lock_guard<std::mutex> lock(state_->mu);
         state_->pending.erase(id);
+    }
+
+    // 流已关闭（对端断开/底层关闭）：结算所有在途请求并让心跳退出（对齐 JS _onClose）。
+    static void handleStreamClose(const std::shared_ptr<State>& state) {
+        if (state->closed.load()) return; // 显式 close 已结算
+        if (state->streamClosed.exchange(true)) return;
+        rejectAll(state, "stream error: stream closed", "ECLOSED");
+    }
+
+    // 入口守卫：协议已销毁或流已关闭时抛 ECLOSED（对齐 JS _track/_sendAndTrack/sendRaw）。
+    void throwIfClosed() const {
+        if (state_->closed.load()) throw RpcException("RPC Protocol destroyed", "ECLOSED");
+        if (state_->streamClosed.load() || ms_->isClosed()) throw RpcException("stream closed", "ECLOSED");
+    }
+
+    // 发送失败统一包装：关闭态按 ECLOSED，否则 ESEND（对齐 JS send failed 包装）。
+    [[noreturn]] void throwSendFailed() const {
+        if (state_->closed.load()) throw RpcException("RPC Protocol destroyed", "ECLOSED");
+        if (state_->streamClosed.load() || ms_->isClosed()) {
+            throw RpcException("send failed: Stream is not connected", "ECLOSED");
+        }
+        throw RpcException("send failed", "ESEND");
     }
 
     Json waitResult(const std::string& id, std::shared_ptr<Pending> pending, const std::string& method,
@@ -340,7 +375,7 @@ private:
                               int64_t intervalMs, int64_t timeoutMs) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(intervalMs));
-            if (state->closed.load()) return;
+            if (state->closed.load() || state->streamClosed.load()) return;
             if (state->heartbeatDisabled.load()) return;   // v1.1.2：能力协商停用心跳
             int64_t silent = nowMs() - state->lastReceived.load();
             if (timeoutMs > 0 && silent >= timeoutMs) {
@@ -371,6 +406,7 @@ private:
 
     static void handleMessage(const std::vector<uint8_t>& data, const std::shared_ptr<State>& state,
                               const std::shared_ptr<MessageStream>& ms) {
+        if (state->closed.load()) return;
         if (data.size() < 18) return;
         uint8_t msgType = data[0];
         uint8_t contentType = data[1];
@@ -424,7 +460,13 @@ private:
                 }
             }
         } else if (msgType == TYPE_EVENT) {
-            if (!state->requiredToken.empty() && !state->authenticated.load()) return; // 未鉴权事件直接丢弃
+            if (!state->requiredToken.empty() && !state->authenticated.load()) {
+                // 未鉴权事件直接丢弃；每个会话只提示一次，避免排查黑洞
+                if (!state->unauthEventWarned.exchange(true)) {
+                    fprintf(stderr, "[RpcProtocol] 收到未握手对端的事件，已丢弃（子进程需先 HELLO 握手）\n");
+                }
+                return;
+            }
             std::lock_guard<std::mutex> lock(state->mu);
             if (state->onEvent) state->onEvent(contentType, std::move(content));
         } else if (msgType == TYPE_PING) {
@@ -585,7 +627,13 @@ private:
                 serializeResponse(result, respType, respBody);
             } catch (const std::exception& e) {
                 respType = CONTENT_JSON;
-                std::string body = Json::object().set("error", Json::ofStr(e.what())).dump();
+                const char* what = e.what();
+                std::string msg = (what && *what) ? std::string(what) : std::string("未知错误");
+                std::string body = Json::object().set("error", Json::ofStr(msg)).dump();
+                respBody.assign(body.begin(), body.end());
+            } catch (...) {
+                respType = CONTENT_JSON;
+                std::string body = Json::object().set("error", Json::ofStr("未知错误")).dump();
                 respBody.assign(body.begin(), body.end());
             }
         }

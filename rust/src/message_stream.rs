@@ -31,12 +31,14 @@ impl std::error::Error for StreamError {}
 type MessageCb = Box<dyn Fn(Vec<u8>) + Send>;
 type ErrorCb = Box<dyn Fn(StreamError) + Send>;
 type SyncCb = Box<dyn Fn() + Send>;
+type CloseCb = Box<dyn Fn() + Send>;
 
 #[derive(Default)]
 struct Callbacks {
     on_message: Option<MessageCb>,
     on_error: Option<ErrorCb>,
     on_sync_complete: Option<SyncCb>,
+    on_close: Option<CloseCb>,
 }
 
 struct Shared {
@@ -47,6 +49,7 @@ struct Shared {
     sync_timeout_ms: u64,
     callbacks: Mutex<Callbacks>,
     closed: AtomicBool,
+    close_notified: AtomicBool,
     started: AtomicBool,
     protocol_mode: AtomicBool,
     sync_generation: AtomicU64, // 重同步计时世代号，退出协议模式时递增作废旧计时
@@ -71,6 +74,7 @@ impl MessageStream {
                 sync_timeout_ms: 3000,
                 callbacks: Mutex::new(Callbacks::default()),
                 closed: AtomicBool::new(false),
+                close_notified: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 protocol_mode: AtomicBool::new(false),
                 sync_generation: AtomicU64::new(0),
@@ -116,8 +120,15 @@ impl MessageStream {
         self.shared.callbacks.lock().unwrap().on_sync_complete = Some(f);
     }
 
+    pub fn on_close(&self, f: CloseCb) {
+        self.shared.callbacks.lock().unwrap().on_close = Some(f);
+    }
+
     /// 启动读循环（幂等）。必须先设置回调。
     pub fn start(&self) {
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return;
+        }
         if self.shared.started.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -145,7 +156,7 @@ impl MessageStream {
             }
         }
         if self.shared.closed.load(Ordering::SeqCst) {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
+            return Err(closed_io_error());
         }
         self.send_frame(data)
     }
@@ -165,6 +176,9 @@ impl MessageStream {
             frame[off..off + 4].copy_from_slice(&crc32(data).to_le_bytes());
         }
         let mut w = self.shared.writer.lock().unwrap();
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(closed_io_error());
+        }
         w.write_all(&frame)
     }
 
@@ -180,15 +194,42 @@ impl MessageStream {
         frame[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
         frame[8..].copy_from_slice(data);
         let mut w = self.shared.writer.lock().unwrap();
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(closed_io_error());
+        }
         w.write_all(&frame)
     }
 
+    /// 关闭消息流（幂等）：置关闭态、唤醒重同步门控并广播一次 close。
     pub fn close(&self) {
-        self.shared.closed.store(true, Ordering::SeqCst);
+        if self.shared.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         self.shared.sync_generation.fetch_add(1, Ordering::SeqCst);
-        let _g = self.shared.gate_mutex.lock().unwrap();
-        self.shared.gate_cond.notify_all(); // 唤醒门控中的发送方，使其以关闭失败
+        {
+            let _g = self.shared.gate_mutex.lock().unwrap();
+            self.shared.gate_cond.notify_all(); // 唤醒门控中的发送方，使其以关闭失败
+        }
+        notify_close(&self.shared);
         // 关闭底层 writer（若是 TcpStream 等可 shutdown 的类型，由调用方处理）
+    }
+}
+
+fn closed_io_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        StreamError { message: "Stream is not connected".into(), code: "ECLOSED".into() },
+    )
+}
+
+/// 广播一次 close 事件，保证上层能结算在途请求（幂等）。
+fn notify_close(shared: &Shared) {
+    if shared.close_notified.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let cb = shared.callbacks.lock().unwrap();
+    if let Some(f) = &cb.on_close {
+        f();
     }
 }
 
@@ -233,10 +274,14 @@ fn read_loop(mut reader: Box<dyn Read + Send>, shared: Arc<Shared>) {
     let mut st = ReadState { buf: Vec::new(), head: 0, protocol_mode: false, expected_len: None };
     let mut tmp = [0u8; 65536];
     loop {
+        if shared.closed.load(Ordering::SeqCst) {
+            st.clear();
+            return;
+        }
         match reader.read(&mut tmp) {
             Ok(0) => {
                 if !shared.closed.load(Ordering::SeqCst) {
-                    emit_error(&shared, "stream ended", "ECLOSED");
+                    fail_closed(&shared, &mut st, "Connection closed");
                 }
                 return;
             }
@@ -247,11 +292,31 @@ fn read_loop(mut reader: Box<dyn Read + Send>, shared: Arc<Shared>) {
             Err(e) => {
                 if !shared.closed.load(Ordering::SeqCst) {
                     emit_error(&shared, &e.to_string(), "ESOCKET");
+                    fail_closed(&shared, &mut st, "Connection closed");
                 }
                 return;
             }
         }
     }
+}
+
+/// 读循环结束/对端关闭时的统一收口（对齐 JS _failClosed）。
+/// 幂等：置关闭态、唤醒重同步门控、清空缓冲、广播 close 一次并上报 ECLOSED。
+fn fail_closed(shared: &Shared, st: &mut ReadState, reason: &str) {
+    if shared.closed.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    st.clear();
+    st.expected_len = None;
+    st.protocol_mode = false;
+    shared.protocol_mode.store(false, Ordering::SeqCst);
+    shared.sync_generation.fetch_add(1, Ordering::SeqCst);
+    {
+        let _g = shared.gate_mutex.lock().unwrap();
+        shared.gate_cond.notify_all(); // 唤醒门控中的发送方，使其以 ECLOSED 失败
+    }
+    notify_close(shared);
+    emit_error(shared, reason, "ECLOSED");
 }
 
 fn emit_error(shared: &Shared, msg: &str, code: &str) {
@@ -269,6 +334,9 @@ fn emit_message(shared: &Shared, data: Vec<u8>) {
 }
 
 fn reset(st: &mut ReadState, shared: &Arc<Shared>) {
+    if shared.closed.load(Ordering::SeqCst) {
+        return;
+    }
     st.protocol_mode = true;
     st.clear();
     st.expected_len = None;
@@ -305,9 +373,14 @@ fn sync_watch(shared: Arc<Shared>, gen: u64) {
         shared.gate_cond.notify_all();
     }
     emit_error(&shared, "resync handshake timeout", "ERESYNC_TIMEOUT");
-    shared.closed.store(true, Ordering::SeqCst);
-    let _g = shared.gate_mutex.lock().unwrap();
-    shared.gate_cond.notify_all();
+    if !shared.closed.swap(true, Ordering::SeqCst) {
+        shared.sync_generation.fetch_add(1, Ordering::SeqCst);
+        {
+            let _g = shared.gate_mutex.lock().unwrap();
+            shared.gate_cond.notify_all();
+        }
+        notify_close(&shared);
+    }
 }
 
 fn le32(b: &[u8]) -> u32 {

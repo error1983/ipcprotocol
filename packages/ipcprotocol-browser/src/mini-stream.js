@@ -115,12 +115,14 @@ export class MiniMessageStream extends Emitter {
         this._syncTimer = null;
         this._closed = false;
         this._chain = Promise.resolve();
+        this._drains = new Set();
 
         this._onData = (chunk) => this._handleData(chunk);
         this._onClose = () => this._failClosed('link closed');
+        this._onLinkError = (err) => { if (!this._closed) this.emit('error', err); };
         link.on('data', this._onData);
         link.on('close', this._onClose);
-        link.on('error', (err) => this.emit('error', err));
+        link.on('error', this._onLinkError);
     }
 
     // ---------------- 发送 ----------------
@@ -148,13 +150,44 @@ export class MiniMessageStream extends Emitter {
     }
 
     async _writeFrame(data) {
-        if (this._closed) throw ipcError('stream closed', 'ECLOSED');
+        if (this._closed || !this.link) throw ipcError('stream closed', 'ECLOSED');
         const frame = this._encode(data);
         if (!this.link.write(frame)) {
-            await new Promise((resolve) => {
-                const done = () => { this.link.off('drain', done); resolve(); };
-                this.link.on('drain', done);
-            });
+            await this._waitDrain();
+        }
+    }
+
+    /** 等待底层可写；断链/销毁时必须结算，避免写队列永久卡在 drain 上 */
+    _waitDrain() {
+        const link = this.link;
+        if (!link || link.destroyed || this._closed) return Promise.reject(ipcError('stream closed', 'ECLOSED'));
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                this._drains.delete(fail);
+                link.off('drain', done);
+                link.off('close', onClose);
+                link.off('error', fail);
+            };
+            const done = () => { finish(); resolve(); };
+            const fail = (e) => { finish(); reject(e instanceof Error ? e : ipcError('write failed', 'ECLOSED')); };
+            const onClose = () => fail(ipcError('link closed during write', 'ECLOSED'));
+            this._drains.add(fail);
+            link.on('drain', done);
+            link.on('close', onClose);
+            link.on('error', fail);
+        });
+    }
+
+    /** 主动结算所有挂起的背压 drain，避免 destroy/断链后写队列永久卡住 */
+    _abortDrains(reason) {
+        if (!this._drains || this._drains.size === 0) return;
+        const drains = [...this._drains];
+        this._drains.clear();
+        for (const fail of drains) {
+            try { fail(ipcError(reason, 'ECLOSED')); } catch { }
         }
     }
 
@@ -171,7 +204,7 @@ export class MiniMessageStream extends Emitter {
         raw.set(PROTOCOL_HEADER, 0);
         writeU32(raw, 4, body.length);
         raw.set(body, 8);
-        if (this._closed) return Promise.resolve();
+        if (this._closed || !this.link) return Promise.resolve();
         this.link.write(raw);
         return Promise.resolve();
     }
@@ -284,15 +317,18 @@ export class MiniMessageStream extends Emitter {
     }
 
     _enterResync() {
+        if (this._closed) return;
         this._buf = new Uint8Array(0);
         this._expectedLength = null;
-        if (this._resyncing) return;
         this._resyncing = true;
+        this._clearSyncTimer();
+        // 重入（连续坏帧 / reset）：先清掉旧计时器再重新计时，避免旧定时器提前误报超时
         // 这里只发错误包（调用方已发），等对端回 RESET_CONFIRM 才能恢复；
         // 主动发 RESET_CONFIRM 会把「没在重同步」的对端带偏。
         if (this.syncTimeoutMs > 0) {
             this._syncTimer = setTimeout(() => {
                 this._syncTimer = null;
+                if (this._closed || !this._resyncing) return;
                 this._emitError(ipcError('重同步超时', 'ERESYNC_TIMEOUT'));
             }, this.syncTimeoutMs);
         }
@@ -315,8 +351,26 @@ export class MiniMessageStream extends Emitter {
         if (this._closed) return;
         this._closed = true;
         this._clearSyncTimer();
+        this._resyncing = false;
+        this._abortDrains(reason);
+        this._buf = new Uint8Array(0);
+        this._expectedLength = null;
+        this._detach();
+        this._notifyClose(true);
         this._emitError(ipcError(reason, 'ECLOSED'));
-        this.emit('close');
+    }
+
+    /** 广播一次 close 事件，保证上层能结算在途请求 */
+    _notifyClose(emitCloseEvent = true) {
+        if (this._closeNotified) return;
+        this._closeNotified = true;
+        if (emitCloseEvent && this.listenerCount('close') > 0) this.emit('close');
+    }
+
+    _detach() {
+        try { this.link?.off('data', this._onData); } catch { }
+        try { this.link?.off('close', this._onClose); } catch { }
+        try { this.link?.off('error', this._onLinkError); } catch { }
     }
 
     _emitError(err) {
@@ -328,9 +382,14 @@ export class MiniMessageStream extends Emitter {
         if (this._closed) return;
         this._closed = true;
         this._clearSyncTimer();
-        try { this.link.off('data', this._onData); } catch { }
+        this._resyncing = false;
+        this._abortDrains('destroyed');
         this._buf = new Uint8Array(0);
-        this.emit('close');
+        this._expectedLength = null;
+        this._detach();
+        this._notifyClose(true);
+        try { this.link?.destroy?.(); } catch { }
+        this.link = null;
     }
 }
 

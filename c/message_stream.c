@@ -77,6 +77,8 @@ struct MessageStream {
     void* on_error_user;
     void (*on_sync)(void*);
     void* on_sync_user;
+    void (*on_close)(void*);
+    void* on_close_user;
 
     pthread_mutex_t send_mu;
     int started;
@@ -88,6 +90,7 @@ struct MessageStream {
     pthread_cond_t watchers_cv; /* 计时线程归零通知 */
     int closed;
     int io_closed;
+    int close_notified;
     int protocolMode;
     int sync_timeout_ms;
     unsigned long long sync_generation;
@@ -129,8 +132,46 @@ void ms_on_sync_complete(MessageStream* ms, void (*cb)(void*), void* user) {
     ms->on_sync_user = user;
 }
 
+void ms_on_close(MessageStream* ms, void (*cb)(void*), void* user) {
+    ms->on_close = cb;
+    ms->on_close_user = user;
+}
+
 static void emit_error(MessageStream* ms, const char* msg, const char* code) {
     if (ms->on_error) ms->on_error(ms->on_error_user, msg, code);
+}
+
+/* 广播一次 close 事件，保证上层能结算在途请求（幂等）。 */
+static void notify_close(MessageStream* ms) {
+    pthread_mutex_lock(&ms->state_mu);
+    if (ms->close_notified) {
+        pthread_mutex_unlock(&ms->state_mu);
+        return;
+    }
+    ms->close_notified = 1;
+    void (*cb)(void*) = ms->on_close;
+    void* user = ms->on_close_user;
+    pthread_mutex_unlock(&ms->state_mu);
+    if (cb) cb(user);
+}
+
+/* 读循环结束/对端关闭时的统一收口（对齐 JS _failClosed）。
+ * 幂等：置关闭态、唤醒重同步门控、清空缓冲、广播 close 一次并上报 ECLOSED。 */
+static void fail_closed(MessageStream* ms, const char* reason) {
+    pthread_mutex_lock(&ms->state_mu);
+    if (ms->closed) {
+        pthread_mutex_unlock(&ms->state_mu);
+        return;
+    }
+    ms->closed = 1;
+    ms->protocolMode = 0;
+    ms->sync_generation++;
+    pthread_cond_broadcast(&ms->sync_cv);
+    pthread_mutex_unlock(&ms->state_mu);
+    buf_clear(&ms->buf); /* 仅读线程访问 */
+    ms->expectedLen = -1;
+    notify_close(ms);
+    emit_error(ms, reason, "ECLOSED");
 }
 
 /* 退出协议模式：作废旧计时并唤醒门控中的发送方 */
@@ -158,30 +199,36 @@ static void* sync_watch(void* arg) {
     }
     int fire = ms->protocolMode && !ms->closed && ms->sync_generation == a->gen;
     if (fire) {
-        ms->closed = 1;
-        ms->io_closed = 1;
-        pthread_cond_broadcast(&ms->sync_cv);
+        ms->protocolMode = 0;
+        ms->sync_generation++;
     }
-    ms->sync_watchers--;
-    if (ms->sync_watchers == 0) pthread_cond_broadcast(&ms->watchers_cv);
     pthread_mutex_unlock(&ms->state_mu);
     if (fire) {
         emit_error(ms, "resync handshake timeout", "ERESYNC_TIMEOUT");
-        if (ms->io.close) ms->io.close(ms->io.ctx);
+        ms_close(ms);
     }
+    /* 等 ms_close 完成后再归零 watcher，避免 destroy 提前释放 ms */
+    pthread_mutex_lock(&ms->state_mu);
+    ms->sync_watchers--;
+    if (ms->sync_watchers == 0) pthread_cond_broadcast(&ms->watchers_cv);
+    pthread_mutex_unlock(&ms->state_mu);
     free(a);
     return NULL;
 }
 
 static void ms_reset(MessageStream* ms) {
-    buf_clear(&ms->buf);
-    ms->expectedLen = -1;
     pthread_mutex_lock(&ms->state_mu);
+    if (ms->closed) {
+        pthread_mutex_unlock(&ms->state_mu);
+        return;
+    }
     ms->protocolMode = 1;
     unsigned long long gen = ++ms->sync_generation;
     int timeout = ms->sync_timeout_ms;
     if (timeout > 0) ms->sync_watchers++;
     pthread_mutex_unlock(&ms->state_mu);
+    buf_clear(&ms->buf);
+    ms->expectedLen = -1;
     if (timeout > 0) {
         SyncWatchArg* a = (SyncWatchArg*)malloc(sizeof(SyncWatchArg));
         a->ms = ms; a->gen = gen; a->timeout = timeout;
@@ -208,7 +255,10 @@ static int send_frame(MessageStream* ms, const unsigned char* data, size_t len) 
     memcpy(frame + headerSize, data, len);
     if (ms->enableCRC) write_le32(frame + headerSize + len, ipc_crc32(data, len));
     pthread_mutex_lock(&ms->send_mu);
-    int ok = ms->io.write(ms->io.ctx, frame, total);
+    pthread_mutex_lock(&ms->state_mu);
+    int closed = ms->closed;
+    pthread_mutex_unlock(&ms->state_mu);
+    int ok = closed ? 0 : ms->io.write(ms->io.ctx, frame, total);
     pthread_mutex_unlock(&ms->send_mu);
     free(frame);
     return ok;
@@ -236,7 +286,10 @@ int ms_send_protocol(MessageStream* ms, const char* data, size_t len) {
     write_le32(frame + 4, (unsigned)len);
     memcpy(frame + 8, data, len);
     pthread_mutex_lock(&ms->send_mu);
-    int ok = ms->io.write(ms->io.ctx, frame, total);
+    pthread_mutex_lock(&ms->state_mu);
+    int closed = ms->closed;
+    pthread_mutex_unlock(&ms->state_mu);
+    int ok = closed ? 0 : ms->io.write(ms->io.ctx, frame, total);
     pthread_mutex_unlock(&ms->send_mu);
     free(frame);
     return ok;
@@ -353,23 +406,31 @@ static void* read_loop(void* arg) {
     MessageStream* ms = (MessageStream*)arg;
     unsigned char tmp[65536];
     for (;;) {
+        if (ms_is_closed(ms)) {
+            buf_clear(&ms->buf);
+            ms->expectedLen = -1;
+            return NULL;
+        }
         int n = ms->io.read(ms->io.ctx, tmp, (int)sizeof(tmp));
         if (n > 0) {
             buf_append(&ms->buf, tmp, (size_t)n);
             process_buffer(ms);
+            continue;
         }
-        if (n <= 0) {
-            if (!ms->closed) {
-                if (n == 0) emit_error(ms, "stream ended", "ECLOSED");
-                else emit_error(ms, "stream read error", "ESOCKET");
-            }
-            return NULL;
+        if (!ms_is_closed(ms)) {
+            if (n < 0) emit_error(ms, "stream read error", "ESOCKET");
+            fail_closed(ms, "Connection closed");
+        } else {
+            buf_clear(&ms->buf);
+            ms->expectedLen = -1;
         }
+        return NULL;
     }
 }
 
 void ms_start(MessageStream* ms) {
     if (ms->started) return;
+    if (ms_is_closed(ms)) return;
     ms->started = 1;
     pthread_create(&ms->thread, NULL, read_loop, ms);
 }
@@ -388,10 +449,17 @@ int ms_is_closed(MessageStream* ms) {
 void ms_close(MessageStream* ms) {
     pthread_mutex_lock(&ms->state_mu);
     int do_close = !ms->io_closed;
-    ms->io_closed = 1;
+    if (ms->closed && !do_close) {
+        pthread_mutex_unlock(&ms->state_mu);
+        return;
+    }
     ms->closed = 1;
+    ms->protocolMode = 0;
+    ms->io_closed = 1;
+    ms->sync_generation++;
     pthread_cond_broadcast(&ms->sync_cv);
     pthread_mutex_unlock(&ms->state_mu);
+    notify_close(ms);
     if (do_close && ms->io.close) ms->io.close(ms->io.ctx);
 }
 

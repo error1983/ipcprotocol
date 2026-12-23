@@ -24,6 +24,8 @@ void ms_on_message(MessageStream* ms, void (*cb)(void* user, const unsigned char
 /* code 为静态错误码字符串（如 "ERESYNC_TIMEOUT"），可能为 NULL；不需释放 */
 void ms_on_error(MessageStream* ms, void (*cb)(void* user, const char* msg, const char* code), void* user);
 void ms_on_sync_complete(MessageStream* ms, void (*cb)(void* user), void* user);
+/* 流关闭时广播一次（幂等），用于上层结算在途请求 */
+void ms_on_close(MessageStream* ms, void (*cb)(void* user), void* user);
 void ms_start(MessageStream* ms);   /* 幂等 */
 /* 重同步握手超时（毫秒），默认 3000；<=0 关闭。须在 ms_start 前设置。 */
 void ms_set_sync_timeout(MessageStream* ms, int timeoutMs);

@@ -90,6 +90,9 @@ pub struct RpcProtocol {
     auth_sent: AtomicBool,
     auth_lock: Mutex<()>,
     close_once: Once,
+    destroyed: Arc<AtomicBool>,
+    stream_closed: Arc<AtomicBool>,
+    unauth_event_warned: Arc<AtomicBool>,
 }
 
 /// v1.1.2 默认能力集合。
@@ -121,6 +124,7 @@ impl RpcProtocol {
         // v1.1.3：区分服务端校验位与客户端握手完成，避免客户端把自己当作已鉴权而跳过 HELLO
         let needs_auth = required_token.is_some();
         let initially_authenticated = required_token.is_none() && auth_token.is_none();
+        let initially_closed = ms.is_closed();
         let rpc = Arc::new(RpcProtocol {
             ms: ms.clone(),
             handlers: Arc::new(Mutex::new(HashMap::new())),
@@ -142,6 +146,9 @@ impl RpcProtocol {
             heartbeat_reason: Mutex::new(None),
             unauthorized_hits: AtomicU32::new(0),
             close_once: Once::new(),
+            destroyed: Arc::new(AtomicBool::new(false)),
+            stream_closed: Arc::new(AtomicBool::new(initially_closed)),
+            unauth_event_warned: Arc::new(AtomicBool::new(false)),
         });
 
         {
@@ -153,21 +160,35 @@ impl RpcProtocol {
             let required = required_token.clone();
             let weak = Arc::downgrade(&rpc);
             let ms2 = ms.clone();
+            let destroyed = rpc.destroyed.clone();
+            let unauth_event_warned = rpc.unauth_event_warned.clone();
             ms.on_message(Box::new(move |data| {
-                handle_message(&data, &handlers, &pending, &on_event, &ms2, &authenticated, &required, &last_received, &weak);
+                handle_message(
+                    &data, &handlers, &pending, &on_event, &ms2, &authenticated, &required, &last_received,
+                    &weak, &destroyed, &unauth_event_warned,
+                );
             }));
         }
         {
             let pending = rpc.pending.clone();
             let on_error = rpc.on_error.clone();
             ms.on_error(Box::new(move |e: StreamError| {
+                let code = if e.code.is_empty() { "ESTREAM".to_string() } else { e.code.clone() };
                 reject_all(&pending, RpcError::Coded {
                     message: format!("Request failed: {}", e.message),
-                    code: e.code.clone(),
+                    code,
                 });
                 let cb = on_error.lock().unwrap();
                 if let Some(f) = &*cb {
                     f(e);
+                }
+            }));
+        }
+        {
+            let weak = Arc::downgrade(&rpc);
+            ms.on_close(Box::new(move || {
+                if let Some(rpc) = weak.upgrade() {
+                    rpc.handle_stream_close();
                 }
             }));
         }
@@ -183,7 +204,10 @@ impl RpcProtocol {
                     Some(r) => r,
                     None => return,
                 };
-                if rpc.ms.is_closed() {
+                if rpc.destroyed.load(Ordering::SeqCst)
+                    || rpc.stream_closed.load(Ordering::SeqCst)
+                    || rpc.ms.is_closed()
+                {
                     return;
                 }
                 if rpc.heartbeat_disabled.load(Ordering::SeqCst) {
@@ -247,7 +271,9 @@ impl RpcProtocol {
 
     /// 带 to 路由与显式超时的请求；超时返回 RpcError::Timeout（code=ETIMEDOUT），对齐 JS 修复版。
     pub fn send_request_to_timeout(&self, method: &str, params: Json, to: Option<&str>, timeout: Duration) -> Result<Json, RpcError> {
+        self.close_state_error()?;
         self.ensure_auth()?;
+        self.close_state_error()?;
         let id = new_uuid();
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
@@ -261,7 +287,7 @@ impl RpcProtocol {
         let body = json::stringify(&payload);
         if let Err(e) = self.ms.send(&build_message(TYPE_REQUEST, CONTENT_JSON, &id, body.as_bytes())) {
             self.pending.lock().unwrap().remove(&id);
-            return Err(RpcError::Message(e.to_string()));
+            return Err(wrap_send_error(&e));
         }
         self.wait_result(&id, rx, method, timeout)
     }
@@ -273,7 +299,9 @@ impl RpcProtocol {
 
     /// 带显式超时的二进制请求；Duration::ZERO 关闭超时。
     pub fn send_request_binary_timeout(&self, method: &str, data: &[u8], args: Vec<Json>, timeout: Duration) -> Result<Json, RpcError> {
+        self.close_state_error()?;
         self.ensure_auth()?;
+        self.close_state_error()?;
         let id = new_uuid();
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
@@ -281,7 +309,7 @@ impl RpcProtocol {
         let body = encode_binary_request(method, data, &args);
         if let Err(e) = self.ms.send(&build_message(TYPE_REQUEST, CONTENT_BINARY, &id, &body)) {
             self.pending.lock().unwrap().remove(&id);
-            return Err(RpcError::Message(e.to_string()));
+            return Err(wrap_send_error(&e));
         }
         self.wait_result(&id, rx, method, timeout)
     }
@@ -303,30 +331,65 @@ impl RpcProtocol {
 
     /// 发送单向事件。
     pub fn send_text(&self, text: &str) -> Result<(), RpcError> {
+        self.close_state_error()?;
         self.ms
             .send(&build_message(TYPE_EVENT, CONTENT_TEXT, &new_uuid(), text.as_bytes()))
-            .map_err(|e| RpcError::Message(e.to_string()))
+            .map_err(|e| wrap_send_error(&e))
     }
 
     pub fn send_json(&self, value: &Json) -> Result<(), RpcError> {
+        self.close_state_error()?;
         let body = json::stringify(value);
         self.ms
             .send(&build_message(TYPE_EVENT, CONTENT_JSON, &new_uuid(), body.as_bytes()))
-            .map_err(|e| RpcError::Message(e.to_string()))
+            .map_err(|e| wrap_send_error(&e))
     }
 
     pub fn send_binary(&self, data: &[u8]) -> Result<(), RpcError> {
+        self.close_state_error()?;
         self.ms
             .send(&build_message(TYPE_EVENT, CONTENT_BINARY, &new_uuid(), data))
-            .map_err(|e| RpcError::Message(e.to_string()))
+            .map_err(|e| wrap_send_error(&e))
     }
 
-    /// 销毁：拒绝所有 pending 并关闭流。
+    /// 销毁：拒绝所有 pending（code=ECLOSED）并关闭流。
     pub fn close(&self) {
         self.close_once.call_once(|| {
-            reject_all(&self.pending, RpcError::Message("RPC Protocol destroyed".into()));
+            self.destroyed.store(true, Ordering::SeqCst);
+            reject_all(
+                &self.pending,
+                RpcError::Coded { message: "RPC Protocol destroyed".into(), code: "ECLOSED".into() },
+            );
             self.ms.close();
         });
+    }
+
+    /// 底层流关闭：以 ECLOSED 结算全部在途请求（对齐 JS RpcProtocol._onClose）。
+    fn handle_stream_close(&self) {
+        if self.destroyed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.stream_closed.store(true, Ordering::SeqCst);
+        reject_all(
+            &self.pending,
+            RpcError::Coded { message: "stream error: stream closed".into(), code: "ECLOSED".into() },
+        );
+    }
+
+    /// 协议已销毁或底层流已关闭时的 ECLOSED 错误。
+    fn closed_error(&self) -> RpcError {
+        if self.destroyed.load(Ordering::SeqCst) {
+            RpcError::Coded { message: "RPC Protocol destroyed".into(), code: "ECLOSED".into() }
+        } else {
+            RpcError::Coded { message: "stream closed".into(), code: "ECLOSED".into() }
+        }
+    }
+
+    fn close_state_error(&self) -> Result<(), RpcError> {
+        if self.destroyed.load(Ordering::SeqCst) || self.stream_closed.load(Ordering::SeqCst) {
+            return Err(self.closed_error());
+        }
+        Ok(())
     }
 
     // ---- v1.1: HELLO 握手 ----
@@ -338,6 +401,7 @@ impl RpcProtocol {
 
     /// 带显式超时的 HELLO 握手；Duration::ZERO 关闭超时。
     pub fn hello_timeout(&self, timeout: Duration) -> Result<Json, RpcError> {
+        self.close_state_error()?;
         let id = new_uuid();
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
@@ -352,7 +416,7 @@ impl RpcProtocol {
         let body = json::stringify(&payload);
         if let Err(e) = self.ms.send(&build_message(TYPE_HELLO, CONTENT_JSON, &id, body.as_bytes())) {
             self.pending.lock().unwrap().remove(&id);
-            return Err(RpcError::Message(e.to_string()));
+            return Err(wrap_send_error(&e));
         }
         self.wait_result(&id, rx, "hello", timeout)
     }
@@ -413,6 +477,16 @@ fn reject_all(pending: &Arc<Mutex<PendingMap>>, err: RpcError) {
     }
 }
 
+/// 发送失败包装：流错误沿用其 code，否则 ESEND（对齐 JS _sendAndTrack）。
+fn wrap_send_error(e: &std::io::Error) -> RpcError {
+    let code = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<StreamError>())
+        .map(|se| if se.code.is_empty() { "ESEND".to_string() } else { se.code.clone() })
+        .unwrap_or_else(|| "ESEND".to_string());
+    RpcError::Coded { message: format!("send failed: {}", e), code }
+}
+
 fn handle_message(
     data: &[u8],
     handlers: &Arc<Mutex<HashMap<String, Arc<Handler>>>>,
@@ -423,7 +497,12 @@ fn handle_message(
     required_token: &Option<String>,
     last_received: &AtomicU64,
     rpc_weak: &Weak<RpcProtocol>,
+    destroyed: &AtomicBool,
+    unauth_event_warned: &AtomicBool,
 ) {
+    if destroyed.load(Ordering::SeqCst) {
+        return;
+    }
     if data.len() < 18 {
         eprintln!("[ipc] message too short: {}", data.len());
         return;
@@ -483,7 +562,11 @@ fn handle_message(
         }
         TYPE_EVENT => {
             if required_token.is_some() && !authenticated.load(Ordering::SeqCst) {
-                return; // 未鉴权事件直接丢弃
+                // 未鉴权事件丢弃；每个会话提示一次，避免排查黑洞（对齐 JS 一次性告警）
+                if !unauth_event_warned.swap(true, Ordering::SeqCst) {
+                    eprintln!("[RpcProtocol] 收到未握手对端的事件，已丢弃（子进程需先 HELLO 握手）");
+                }
+                return;
             }
             let cb = on_event.lock().unwrap();
             if let Some(f) = &*cb {

@@ -95,6 +95,23 @@ class Emitter {
     }
 }
 
+// handler 抛出的非 Error 对象直接 String() 会变成 [object Object]，
+// 对端只能看到一句没有信息含量的话；有 message 用 message，有 JSON 形状就交 JSON。
+function describeRemoteError(err) {
+    if (err == null) return '未知错误';
+    if (typeof err === 'string') return err;
+    if (typeof err?.message === 'string' && err.message) return err.message;
+    if (typeof err === 'object') {
+        try {
+            const json = JSON.stringify(err);
+            if (json && json !== '{}') return json;
+        } catch {
+            // 循环引用等序列化不了的情形：落到下面的 String
+        }
+    }
+    return String(err);
+}
+
 export class MiniRpc extends Emitter {
     /**
      * @param {import('./mini-stream.js').MiniMessageStream} stream 已创建的帧层
@@ -141,18 +158,23 @@ export class MiniRpc extends Emitter {
         this.heartbeatDisabledReason = null;
         this._lastReceived = Date.now();
         this._destroyed = false;
+        this._streamClosed = false;
         this._unauthorizedHits = 0;
 
-        this.stream.on('message', (bytes) => this._handleMessage(bytes));
-        this.stream.on('error', (err) => {
+        this._onMessage = (bytes) => this._handleMessage(bytes);
+        this._onStreamError = (err) => {
             this._rejectAll(err);
             this._emitError(err);
-        });
-        this.stream.on('close', () => {
+        };
+        this._onClose = () => {
+            this._streamClosed = true;
             this._rejectAll(new MiniRpcError('stream closed', { code: 'ECLOSED' }));
             this._stopHeartbeat();
             this._emitClose();
-        });
+        };
+        this.stream.on('message', this._onMessage);
+        this.stream.on('error', this._onStreamError);
+        this.stream.on('close', this._onClose);
 
         if (heartbeatIntervalMs > 0) {
             this._heartbeatTimer = setInterval(() => this._heartbeatTick(), heartbeatIntervalMs);
@@ -169,6 +191,9 @@ export class MiniRpc extends Emitter {
     }
 
     _sendRaw(type, contentType, uuid, data) {
+        if (this._destroyed) return Promise.reject(new MiniRpcError('rpc destroyed', { code: 'ECLOSED' }));
+        if (this._streamClosed) return Promise.reject(new MiniRpcError('stream closed', { code: 'ECLOSED' }));
+        if (!this.stream) return Promise.reject(new MiniRpcError('stream is not initialized', { code: 'ECLOSED' }));
         let payload;
         if (contentType === CONTENT_TYPES.TEXT) payload = encoder.encode(String(data));
         else if (contentType === CONTENT_TYPES.JSON) payload = encoder.encode(JSON.stringify(data));
@@ -205,6 +230,7 @@ export class MiniRpc extends Emitter {
 
     _request(uuid, method, sendFn, timeoutMs) {
         if (this._destroyed) return Promise.reject(new MiniRpcError('rpc destroyed', { code: 'ECLOSED' }));
+        if (this._streamClosed) return Promise.reject(new MiniRpcError('stream closed', { code: 'ECLOSED' }));
 
         return new Promise((resolve, reject) => {
             const timer = timeoutMs > 0
@@ -238,6 +264,7 @@ export class MiniRpc extends Emitter {
 
     // ---------------- 入站处理 ----------------
     _handleMessage(bytes) {
+        if (this._destroyed) return;
         this._lastReceived = Date.now();
         if (bytes.length < 18) { this._emitError(new MiniRpcError('报文过短', { code: 'EMALFORMED' })); return; }
         const type = bytes[0];
@@ -256,7 +283,14 @@ export class MiniRpc extends Emitter {
             case TYPES.REQUEST: return void this._handleRequest(uuid, contentType, content, payload);
             case TYPES.RESPONSE: return void this._handleResponse(uuid, content);
             case TYPES.EVENT:
-                if (!this._authenticated) return;
+                if (this.requiredTokens.size > 0 && !this._authenticated) {
+                    // 未鉴权事件丢弃。只丢不响是个排查黑洞：每个会话提示一次，不刷日志。
+                    if (!this._unauthEventWarned) {
+                        this._unauthEventWarned = true;
+                        console.warn('[MiniRpc] 收到未握手对端的事件，已丢弃（对端需先 HELLO 握手）');
+                    }
+                    return;
+                }
                 this.emit('event', { contentType, content });
                 return;
             case TYPES.PING:
@@ -271,7 +305,7 @@ export class MiniRpc extends Emitter {
     }
 
     async _handleRequest(uuid, contentType, content, payload) {
-        if (!this._authenticated) {
+        if (this.requiredTokens.size > 0 && !this._authenticated) {
             this._unauthorizedHits++;
             this._sendRaw(TYPES.RESPONSE, CONTENT_TYPES.JSON, uuid, { error: 'Unauthorized' }).catch(() => { });
             if (this._unauthorizedHits >= 5) this.destroy();
@@ -312,7 +346,7 @@ export class MiniRpc extends Emitter {
             const result = await handler(...args);
             await this._sendResult(uuid, result);
         } catch (err) {
-            await this._sendRaw(TYPES.RESPONSE, CONTENT_TYPES.JSON, uuid, { error: String(err?.message || err) }).catch(() => { });
+            await this._sendRaw(TYPES.RESPONSE, CONTENT_TYPES.JSON, uuid, { error: describeRemoteError(err) }).catch(() => { });
         }
     }
 
@@ -330,7 +364,8 @@ export class MiniRpc extends Emitter {
         if (entry.timer) clearTimeout(entry.timer);
         if (content && typeof content === 'object' && !Array.isArray(content) && content.error !== undefined
             && !(content instanceof Uint8Array)) {
-            entry.reject(new MiniRpcError(String(content.error), { code: 'EREMOTE', remote: true }));
+            const message = typeof content.error === 'string' ? content.error : JSON.stringify(content.error);
+            entry.reject(new MiniRpcError(message, { code: 'EREMOTE', remote: true }));
             return;
         }
         entry.resolve(content);
@@ -430,7 +465,11 @@ export class MiniRpc extends Emitter {
         this._destroyed = true;
         this._stopHeartbeat();
         this._rejectAll(new MiniRpcError('rpc destroyed', { code: 'ECLOSED' }));
+        try { this.stream?.off('message', this._onMessage); } catch { }
+        try { this.stream?.off('error', this._onStreamError); } catch { }
+        try { this.stream?.off('close', this._onClose); } catch { }
         try { this.stream.destroy(); } catch { }
+        this.stream = null;
         this._emitClose();
     }
 

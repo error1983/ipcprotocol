@@ -84,7 +84,10 @@ type RpcProtocol struct {
 	authSent atomic.Bool
 	authMu   sync.Mutex
 
-	closeOnce sync.Once
+	closeOnce         sync.Once
+	destroyed         atomic.Bool
+	streamClosed      atomic.Bool
+	unauthEventWarned atomic.Bool
 }
 
 // DefaultCapabilities v1.1.2 默认能力集合。
@@ -122,6 +125,8 @@ func NewRpcProtocolOptions(ms *MessageStream, heartbeatInterval, heartbeatTimeou
 	rpc.lastReceived.Store(time.Now().UnixMilli())
 	ms.OnMessage = rpc.handleMessage
 	ms.OnError = rpc.handleStreamError
+	ms.OnClose = rpc.handleStreamClose
+	rpc.streamClosed.Store(ms.isClosed())
 	ms.Start()
 	if heartbeatInterval > 0 {
 		rpc.hbStop = make(chan struct{})
@@ -139,7 +144,7 @@ func (rpc *RpcProtocol) heartbeatLoop() {
 		case <-rpc.hbStop:
 			return
 		case <-ticker.C:
-			if rpc.heartbeatDisabled.Load() {
+			if rpc.destroyed.Load() || rpc.streamClosed.Load() || rpc.heartbeatDisabled.Load() {
 				return
 			}
 			silent := time.Since(time.UnixMilli(rpc.lastReceived.Load()))
@@ -188,7 +193,13 @@ func (rpc *RpcProtocol) SendRequestTimeout(method string, params any, timeout ti
 
 // SendRequestToTimeout 带 to 路由与显式超时的请求；超时返回 *RpcError{Code: "ETIMEDOUT"}，对齐 JS 修复版。
 func (rpc *RpcProtocol) SendRequestToTimeout(method string, params any, to string, timeout time.Duration) (any, error) {
+	if err := rpc.closeStateError(); err != nil {
+		return nil, err
+	}
 	if err := rpc.ensureAuth(); err != nil {
+		return nil, err
+	}
+	if err := rpc.closeStateError(); err != nil {
 		return nil, err
 	}
 	id := newUUID()
@@ -208,7 +219,7 @@ func (rpc *RpcProtocol) SendRequestToTimeout(method string, params any, to strin
 	}
 	if err := rpc.ms.Send(buildMessage(TypeRequest, ContentJSON, id, body)); err != nil {
 		rpc.removePending(id)
-		return nil, err
+		return nil, wrapSendError(err)
 	}
 	return rpc.waitResult(id, ch, method, timeout)
 }
@@ -220,7 +231,13 @@ func (rpc *RpcProtocol) SendRequestBinary(method string, data []byte, args ...an
 
 // SendRequestBinaryTimeout 带显式超时的二进制请求；0 关闭超时。
 func (rpc *RpcProtocol) SendRequestBinaryTimeout(timeout time.Duration, method string, data []byte, args ...any) (any, error) {
+	if err := rpc.closeStateError(); err != nil {
+		return nil, err
+	}
 	if err := rpc.ensureAuth(); err != nil {
+		return nil, err
+	}
+	if err := rpc.closeStateError(); err != nil {
 		return nil, err
 	}
 	id := newUUID()
@@ -232,7 +249,7 @@ func (rpc *RpcProtocol) SendRequestBinaryTimeout(timeout time.Duration, method s
 	body := encodeBinaryRequest(method, data, args)
 	if err := rpc.ms.Send(buildMessage(TypeRequest, ContentBinary, id, body)); err != nil {
 		rpc.removePending(id)
-		return nil, err
+		return nil, wrapSendError(err)
 	}
 	return rpc.waitResult(id, ch, method, timeout)
 }
@@ -259,32 +276,128 @@ func (rpc *RpcProtocol) waitResult(id string, ch chan rpcResult, method string, 
 
 // SendText / SendJSON / SendBinary 发送单向事件。
 func (rpc *RpcProtocol) SendText(text string) error {
-	return rpc.ms.Send(buildMessage(TypeEvent, ContentText, newUUID(), []byte(text)))
+	if err := rpc.closeStateError(); err != nil {
+		return err
+	}
+	return wrapSendError(rpc.ms.Send(buildMessage(TypeEvent, ContentText, newUUID(), []byte(text))))
 }
 
 func (rpc *RpcProtocol) SendJSON(value any) error {
+	if err := rpc.closeStateError(); err != nil {
+		return err
+	}
 	body, err := json.Marshal(normalizeJSON(value))
 	if err != nil {
 		return err
 	}
-	return rpc.ms.Send(buildMessage(TypeEvent, ContentJSON, newUUID(), body))
+	return wrapSendError(rpc.ms.Send(buildMessage(TypeEvent, ContentJSON, newUUID(), body)))
 }
 
 func (rpc *RpcProtocol) SendBinary(data []byte) error {
-	return rpc.ms.Send(buildMessage(TypeEvent, ContentBinary, newUUID(), data))
+	if err := rpc.closeStateError(); err != nil {
+		return err
+	}
+	return wrapSendError(rpc.ms.Send(buildMessage(TypeEvent, ContentBinary, newUUID(), data)))
 }
 
-// Close 销毁：拒绝所有 pending 并关闭流。
+// Close 销毁：拒绝所有 pending（code=ECLOSED）并关闭流。
 func (rpc *RpcProtocol) Close() {
 	rpc.closeOnce.Do(func() {
-		rpc.hbOnce.Do(func() {
-			if rpc.hbStop != nil {
-				close(rpc.hbStop)
-			}
-		})
-		rpc.rejectAll(errors.New("RPC Protocol destroyed"))
+		rpc.destroyed.Store(true)
+		rpc.stopHeartbeat()
+		rpc.rejectAll(&RpcError{Value: "RPC Protocol destroyed", Code: "ECLOSED"})
 		rpc.ms.Close()
 	})
+}
+
+func (rpc *RpcProtocol) stopHeartbeat() {
+	rpc.hbOnce.Do(func() {
+		if rpc.hbStop != nil {
+			close(rpc.hbStop)
+		}
+	})
+}
+
+// handleStreamClose 底层流关闭：以 ECLOSED 结算全部在途请求并停掉心跳（对齐 JS RpcProtocol._onClose）。
+func (rpc *RpcProtocol) handleStreamClose() {
+	if rpc.destroyed.Load() {
+		return
+	}
+	rpc.streamClosed.Store(true)
+	rpc.rejectAll(&RpcError{Value: "stream error: stream closed", Code: "ECLOSED"})
+	rpc.stopHeartbeat()
+}
+
+// closedError 协议已销毁或底层流已关闭时的 ECLOSED 错误。
+func (rpc *RpcProtocol) closedError() *RpcError {
+	if rpc.destroyed.Load() {
+		return &RpcError{Value: "RPC Protocol destroyed", Code: "ECLOSED"}
+	}
+	return &RpcError{Value: "stream closed", Code: "ECLOSED"}
+}
+
+func (rpc *RpcProtocol) closeStateError() error {
+	if rpc.destroyed.Load() || rpc.streamClosed.Load() {
+		return rpc.closedError()
+	}
+	return nil
+}
+
+// wrapSendError 发送失败包装：流错误沿用其 code，否则 ESEND（对齐 JS _sendAndTrack）。
+func wrapSendError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var re *RpcError
+	if errors.As(err, &re) {
+		return re
+	}
+	code := "ESEND"
+	var se *StreamError
+	if errors.As(err, &se) && se.Code != "" {
+		code = se.Code
+	}
+	return &RpcError{Value: "send failed: " + describeRemoteError(err), Code: code}
+}
+
+// describeRemoteError 提取远端错误文案（对齐 JS describeRemoteError）：
+// nil→未知错误、字符串原样、error.message 优先、对象转紧凑 JSON、兜底 fmt.Sprint。
+func describeRemoteError(err any) string {
+	if err == nil {
+		return "未知错误"
+	}
+	if s, ok := err.(string); ok {
+		return s
+	}
+	if e, ok := err.(error); ok {
+		if msg := e.Error(); msg != "" {
+			return msg
+		}
+		return fmt.Sprintf("%T", e)
+	}
+	if m, ok := err.(map[string]any); ok {
+		if msg, ok := m["message"].(string); ok && msg != "" {
+			return msg
+		}
+	}
+	if encoded, ok := marshalJSONObject(err); ok {
+		return encoded
+	}
+	return fmt.Sprint(err)
+}
+
+// marshalJSONObject 对 JSON 形状的对象输出紧凑 JSON；空对象 {} 或序列化失败返回 false。
+func marshalJSONObject(v any) (string, bool) {
+	switch v.(type) {
+	case map[string]any, []any, map[string]string, []string, []float64, []int:
+	default:
+		return "", false
+	}
+	b, err := json.Marshal(v)
+	if err != nil || len(b) == 0 || string(b) == "{}" {
+		return "", false
+	}
+	return string(b), true
 }
 
 func (rpc *RpcProtocol) removePending(id string) {
@@ -311,18 +424,25 @@ func (rpc *RpcProtocol) rejectAll(err error) {
 }
 
 func (rpc *RpcProtocol) handleStreamError(err error) {
+	message := err.Error()
+	code := "ESTREAM"
 	var se *StreamError
 	if errors.As(err, &se) {
-		rpc.rejectAll(&RpcError{Value: "Request failed: " + se.Message, Code: se.Code})
-	} else {
-		rpc.rejectAll(fmt.Errorf("Request failed: %w", err))
+		message = se.Message
+		if se.Code != "" {
+			code = se.Code
+		}
 	}
+	rpc.rejectAll(&RpcError{Value: "Request failed: " + message, Code: code})
 	if rpc.OnError != nil {
 		rpc.OnError(err)
 	}
 }
 
 func (rpc *RpcProtocol) handleMessage(data []byte) {
+	if rpc.destroyed.Load() {
+		return
+	}
 	if len(data) < 18 {
 		log.Printf("[ipc] message too short: %d", len(data))
 		return
@@ -367,7 +487,11 @@ func (rpc *RpcProtocol) handleMessage(data []byte) {
 		}
 	case TypeEvent:
 		if rpc.RequiredToken != "" && !rpc.authenticated.Load() {
-			return // 未鉴权事件直接丢弃
+			// 未鉴权事件丢弃；每个会话提示一次，避免排查黑洞（对齐 JS 一次性告警）
+			if rpc.unauthEventWarned.CompareAndSwap(false, true) {
+				log.Printf("[RpcProtocol] 收到未握手对端的事件，已丢弃（子进程需先 HELLO 握手）")
+			}
+			return
 		}
 		if rpc.OnEvent != nil {
 			rpc.OnEvent(contentType, content)
@@ -491,11 +615,7 @@ func (rpc *RpcProtocol) disableHeartbeat(reason string) {
 		return
 	}
 	rpc.heartbeatReason.Store(reason)
-	rpc.hbOnce.Do(func() {
-		if rpc.hbStop != nil {
-			close(rpc.hbStop)
-		}
-	})
+	rpc.stopHeartbeat()
 }
 
 func readCaps(m map[string]any) []string {
@@ -531,6 +651,9 @@ func (rpc *RpcProtocol) Hello() (any, error) {
 
 // HelloTimeout 带显式超时的 HELLO 握手；0 关闭超时。
 func (rpc *RpcProtocol) HelloTimeout(timeout time.Duration) (any, error) {
+	if err := rpc.closeStateError(); err != nil {
+		return nil, err
+	}
 	id := newUUID()
 	ch := make(chan rpcResult, 1)
 	rpc.pendingMu.Lock()
@@ -545,7 +668,7 @@ func (rpc *RpcProtocol) HelloTimeout(timeout time.Duration) (any, error) {
 	body, _ := json.Marshal(payload)
 	if err := rpc.ms.Send(buildMessage(TypeHello, ContentJSON, id, body)); err != nil {
 		rpc.removePending(id)
-		return nil, err
+		return nil, wrapSendError(err)
 	}
 	return rpc.waitResult(id, ch, "hello", timeout)
 }
@@ -600,7 +723,7 @@ func (rpc *RpcProtocol) handleRequest(id string, contentType int, content any, r
 	var respBody []byte
 	if handlerErr != nil {
 		respType = ContentJSON
-		respBody, _ = json.Marshal(map[string]any{"error": handlerErr.Error()})
+		respBody, _ = json.Marshal(map[string]any{"error": describeRemoteError(handlerErr)})
 	} else {
 		respType, respBody = serializeResponse(result)
 	}

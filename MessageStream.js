@@ -97,6 +97,7 @@ export class MessageStream extends EventEmitter {
         this._chain = Promise.resolve();
         this._syncDeferred = null;
         this._syncTimer = null;
+        this._drains = new Set();
 
         const onData = (d) => this._onData(d);
         const onEnd = () => this._failClosed('IPC stream ended');
@@ -140,10 +141,24 @@ export class MessageStream extends EventEmitter {
     _failClosed(reason, closeEvent = false) {
         if (this._closed) return;
         this._closed = true;
-        this._notifyClose(closeEvent);
-        if (this._syncDeferred) { try { this._syncDeferred.reject(ipcError(reason, 'ECLOSED')); } catch { } this._syncDeferred = null; }
         this._clearSyncTimer();
+        if (this._syncDeferred) { try { this._syncDeferred.reject(ipcError(reason, 'ECLOSED')); } catch { } this._syncDeferred = null; }
+        this._abortDrains(reason);
+        this._clearBuffer();
+        this._expectedLength = null;
+        try { this._detach?.(); } catch { }
+        this._notifyClose(closeEvent);
         this._emitError(ipcError(reason, 'ECLOSED'));
+    }
+
+    /** 主动结算所有挂起的背压 drain，避免 destroy/断链后写队列永久卡住 */
+    _abortDrains(reason) {
+        if (!this._drains || this._drains.size === 0) return;
+        const drains = [...this._drains];
+        this._drains.clear();
+        for (const fail of drains) {
+            try { fail(ipcError(reason, 'ECLOSED')); } catch { }
+        }
     }
 
     /** 广播一次 close 事件，保证上层能结算在途请求 */
@@ -323,11 +338,17 @@ export class MessageStream extends EventEmitter {
 
     // ===== 错误 / 重同步 =====
     _enterProtocolMode() {
+        if (this._closed) return;
         this._clearBuffer();
         this._expectedLength = null;
         this._protocolMode = true;
 
         this._clearSyncTimer();
+        // 重入（连续坏帧 / reset）：先结算旧的握手等待者，避免 _syncGate 永久悬挂
+        if (this._syncDeferred) {
+            try { this._syncDeferred.reject(ipcError('stream is resyncing', 'ERESYNC')); } catch { }
+            this._syncDeferred = null;
+        }
         let resolveFn, rejectFn;
         const promise = new Promise((res, rej) => { resolveFn = res; rejectFn = rej; });
         promise.catch(() => { });  // 防止未处理 rejection
@@ -423,19 +444,25 @@ export class MessageStream extends EventEmitter {
     }
 
     _drain() {
-        if (!this.socket || this.socket.destroyed) return Promise.reject(ipcError('stream closed', 'ECLOSED'));
+        const socket = this.socket;
+        if (!socket || socket.destroyed) return Promise.reject(ipcError('stream closed', 'ECLOSED'));
         return new Promise((resolve, reject) => {
-            const done = () => { cleanup(); resolve(); };
-            const fail = (e) => { cleanup(); reject(e instanceof Error ? e : ipcError('write failed', 'ECLOSED')); };
-            const onClose = () => fail(ipcError('stream closed during write', 'ECLOSED'));
-            const cleanup = () => {
-                this.socket.off('drain', done);
-                this.socket.off('close', onClose);
-                this.socket.off('error', fail);
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                this._drains.delete(fail);
+                socket.off('drain', done);
+                socket.off('close', onClose);
+                socket.off('error', fail);
             };
-            this.socket.once('drain', done);
-            this.socket.once('close', onClose);
-            this.socket.once('error', fail);
+            const done = () => { finish(); resolve(); };
+            const fail = (e) => { finish(); reject(e instanceof Error ? e : ipcError('write failed', 'ECLOSED')); };
+            const onClose = () => fail(ipcError('stream closed during write', 'ECLOSED'));
+            this._drains.add(fail);
+            socket.once('drain', done);
+            socket.once('close', onClose);
+            socket.once('error', fail);
         });
     }
 
@@ -464,12 +491,13 @@ export class MessageStream extends EventEmitter {
     destroy() {
         if (this._closed) return;
         this._closed = true;
-        this._notifyClose(true);
-        if (this._syncDeferred) { try { this._syncDeferred.reject(ipcError('destroyed', 'ECLOSED')); } catch { } this._syncDeferred = null; }
         this._clearSyncTimer();
+        if (this._syncDeferred) { try { this._syncDeferred.reject(ipcError('destroyed', 'ECLOSED')); } catch { } this._syncDeferred = null; }
+        this._abortDrains('destroyed');
         this._clearBuffer();
         this._expectedLength = null;
         try { this._detach?.(); } catch { }
+        this._notifyClose(true);
         try { this.socket?.destroy(); } catch { }   // 不再写入 'EOF' 垃圾字节
         this.socket = null;
         this.removeAllListeners();
